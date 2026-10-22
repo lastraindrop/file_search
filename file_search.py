@@ -1358,8 +1358,10 @@ class FileCortexApp:
                 vals = tree.item(sel[0])["values"]
                 if not vals:
                     return
-                full_path = pathlib.Path(vals[0])
-            except (IndexError, ValueError):
+                # Tk coerces numeric-looking names ("123") to int, which
+                # makes Path() raise TypeError; treat like a bad value.
+                full_path = pathlib.Path(str(vals[0]))
+            except (IndexError, ValueError, TypeError):
                 logger.exception("Failed to resolve preview path from search")
                 return
         elif tree == self.tree_proj:
@@ -1371,8 +1373,8 @@ class FileCortexApp:
                 vals = tree.item(sel[0])["values"]
                 if not vals:
                     return
-                full_path = pathlib.Path(vals[0])
-            except (IndexError, ValueError):
+                full_path = pathlib.Path(str(vals[0]))
+            except (IndexError, ValueError, TypeError):
                 logger.exception("Failed to resolve preview path from staging/fav")
                 return
 
@@ -1489,7 +1491,10 @@ class FileCortexApp:
         """
         vals = self.tree_proj.item(node_id).get("values")
         if vals:
-            return pathlib.Path(vals[0])
+            try:
+                return pathlib.Path(str(vals[0]))
+            except (ValueError, TypeError):
+                return None
         return None
 
     def on_tree_expand(self, event: tk.Event) -> None:

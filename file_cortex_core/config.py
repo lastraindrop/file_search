@@ -524,8 +524,17 @@ class DataManager:
                         merged_data = _merge_config_values(
                             self._base_config_data, self.config.model_dump(), disk_data
                         )
-                        self.config = AppConfig.model_validate(merged_data)
-                        data_json = self.config.model_dump_json(indent=4)
+                        # Validate + serialize the merged view WITHOUT
+                        # rebinding self.config: long-lived callers (desktop
+                        # GUI) hold direct ProjectConfig references, and a
+                        # wholesale model_validate() here silently orphans
+                        # them so their later mutations never reach disk.
+                        # External disk edits are adopted onto the disk file
+                        # only; they keep flowing through every save via the
+                        # three-way merge (local-unchanged keys take disk).
+                        data_json = AppConfig.model_validate(
+                            merged_data
+                        ).model_dump_json(indent=4)
 
                         with tempfile.NamedTemporaryFile(
                             "w",
@@ -546,6 +555,9 @@ class DataManager:
                                 if attempt == MAX_SAVE_RETRIES - 1:
                                     raise
                                 time.sleep(0.05 * (attempt + 1))
+                        # Snapshot the LOCAL tree (not the merged view) so
+                        # externally-added keys stay "local-untouched" and
+                        # are re-adopted from disk on every subsequent save.
                         self._base_config_data = self.config.model_dump()
 
                 except Exception:

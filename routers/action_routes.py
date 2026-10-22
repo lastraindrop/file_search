@@ -70,12 +70,23 @@ async def generate_context(
     if proj_config and req.template_name:
         prompt_prefix = proj_config.get("prompt_templates", {}).get(req.template_name)
 
+    # Apply the project's exclude patterns when expanding directories, the
+    # same way /api/project/stats and the desktop export do: otherwise the
+    # export can include files (__pycache__, node_modules...) that the token
+    # estimate filtered out.
+    manual_excludes = [
+        e.strip()
+        for e in (proj_config or {}).get("excludes", "").split()
+        if e.strip()
+    ]
+
     def _build() -> str:
         if req.export_format == "xml":
             return ContextFormatter.to_xml(
                 req.files,
                 root_dir=root,
                 prompt_prefix=prompt_prefix,
+                manual_excludes=manual_excludes,
                 include_blueprint=req.include_blueprint,
                 apply_noise_reducer=noise_reducer,
             )
@@ -83,6 +94,7 @@ async def generate_context(
             req.files,
             root_dir=root,
             prompt_prefix=prompt_prefix,
+            manual_excludes=manual_excludes,
             apply_noise_reducer=noise_reducer,
         )
 

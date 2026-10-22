@@ -93,6 +93,30 @@ def test_three_way_merge_preserves_concurrent_dict_add_after_local_delete():
     )
     assert merged == {"tools": {"new": "other-command"}}
 
+
+def test_dm_save_keeps_project_config_references_live(clean_config, mock_project):
+    """Regression: save() must not orphan long-held ProjectConfig references.
+
+    The desktop GUI holds the object returned by get_project_data_obj() for
+    the whole session. save() used to rebind self.config wholesale via
+    model_validate(merged), silently detaching that object so every later
+    mutation (staging list, excludes, ...) was lost on the next save.
+    """
+    dm = clean_config
+    p = str(mock_project)
+    proj = dm.get_project_data_obj(p)
+    # Any unrelated save (add_to_recent, tags, another project, ...) must
+    # not detach the reference held above.
+    dm.add_to_recent(p)
+    proj.excludes = "GUI_EDIT"
+    proj.staging_list.append("staged_file.txt")
+    dm.save()
+
+    DataManager.reset()
+    reloaded = DataManager().get_project_data(p)
+    assert reloaded["excludes"] == "GUI_EDIT"
+    assert "staged_file.txt" in reloaded["staging_list"]
+
 # -----------------------------------------------------------------------------
 # 3. Project Ops (Groups, Favorites, categories)
 # -----------------------------------------------------------------------------

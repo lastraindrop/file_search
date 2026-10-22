@@ -1090,6 +1090,12 @@ class ActionBridge:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                # Match create_process(): decode as UTF-8 with replacement
+                # instead of the console codepage (strict), or tool output
+                # in another encoding raises UnicodeDecodeError and the
+                # whole run is misreported as an execution error.
+                encoding="utf-8",
+                errors="replace",
                 shell=is_shell,
                 # Detach from our process group on POSIX so the timeout
                 # path's killpg() cannot SIGTERM the server itself.

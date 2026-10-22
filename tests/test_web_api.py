@@ -723,6 +723,31 @@ def test_api_full_generation_flow(project_client, mock_project, fmt):
         assert "```python" in content
 
 
+def test_api_generate_applies_project_excludes(project_client, mock_project):
+    """/api/generate must honor project excludes when expanding directories.
+
+    Regression: the export previously ignored the project's exclude patterns
+    (unlike /api/project/stats), so staged directories leaked excluded files
+    (__pycache__, venv, ...) into the generated context.
+    """
+    venv_dir = mock_project / "venv"
+    venv_dir.mkdir(exist_ok=True)
+    (venv_dir / "lib.py").write_text("print('vendored')", encoding="utf-8")
+
+    res = project_client.post(
+        "/api/generate",
+        json={
+            "files": [str(mock_project)],
+            "project_path": str(mock_project),
+            "export_format": "markdown",
+        },
+    )
+    assert res.status_code == 200
+    content = res.json()["content"]
+    assert "print('hello')" in content
+    assert "vendored" not in content
+
+
 def test_api_search_websocket_protocol(project_client, mock_project):
     """Verify WebSocket search flow and stop events."""
     ws_url = f"/ws/search?path={str(mock_project)}&query=main&mode=smart"
