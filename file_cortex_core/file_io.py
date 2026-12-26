@@ -14,6 +14,49 @@ import pathspec
 
 from .config import logger
 from .format_utils import FormatUtils
+from .security import PathValidator
+
+MAX_SCAN_ENTRIES = 1_000_000
+
+
+class ScanLimitError(ValueError):
+    """Raised before a partial scan can be mistaken for a complete selection."""
+
+
+class _ScanBudget:
+    def __init__(self, stop_event: threading.Event | None):
+        self.stop = stop_event
+        self.remaining = MAX_SCAN_ENTRIES
+
+    def take(self, count: int = 1) -> bool:
+        if self.stop is not None and self.stop.is_set():
+            return False
+        self.remaining -= count
+        if self.remaining < 0:
+            raise ScanLimitError(f"Scan exceeds {MAX_SCAN_ENTRIES} entries; narrow the selection")
+        return True
+
+    def walk(self, root: pathlib.Path) -> Generator[tuple[pathlib.Path, list[str], list[str]]]:
+        """Yield mutable directory lists like os.walk, checking even very wide directories."""
+        pending = [root]
+        while pending and self.take(0):
+            current = pending.pop()
+            if PathValidator.is_link(current):
+                continue
+            dirs, files = [], []
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if not self.take():
+                            return
+                        if entry.is_dir(follow_symlinks=False):
+                            dirs.append(entry.name)
+                        else:
+                            files.append(entry.name)
+            except OSError:
+                continue
+            yield current, dirs, files
+            pending.extend(current / d for d in reversed(dirs))
 
 
 class FileUtils:
@@ -51,10 +94,10 @@ class FileUtils:
             Tuple of (full_path: pathlib.Path, rel_path: pathlib.Path).
         """
         root = pathlib.Path(root)
-        for cur_root, dirs, files in os.walk(root):
-            if stop_event is not None and stop_event.is_set():
-                break
-
+        budget = _ScanBudget(stop_event)
+        if not budget.take() or PathValidator.is_link(root):
+            return
+        for cur_root, dirs, files in budget.walk(root):
             cur_root_path = pathlib.Path(cur_root)
             try:
                 rel_root = cur_root_path.relative_to(root)
@@ -90,20 +133,30 @@ class FileUtils:
                     )
                 return FileUtils.should_ignore(name, rel, excludes, git_spec, is_dir)
 
-            dirs[:] = [
-                d
-                for d in dirs
-                if not _ignored(d, cur_root_path / d, rel_root / d, True, chain)
-            ]
+            kept = []
+            for d in dirs:
+                if not budget.take(0):
+                    return
+                if not PathValidator.is_link(cur_root_path / d) and not _ignored(
+                    d, cur_root_path / d, rel_root / d, True, chain
+                ):
+                    kept.append(d)
+            dirs[:] = kept
 
             if include_dirs:
                 for d in dirs:
+                    if not budget.take(0):
+                        return
                     yield (cur_root_path / d, rel_root / d)
 
             for f in files:
+                if not budget.take(0):
+                    return
                 full_path = cur_root_path / f
                 rel_path = rel_root / f
-                if not _ignored(f, full_path, rel_path, False, chain):
+                if not _ignored(f, full_path, rel_path, False, chain) and not PathValidator.is_link(
+                    full_path
+                ):
                     yield (full_path, rel_path)
 
     @staticmethod
@@ -190,7 +243,7 @@ class FileUtils:
         """
         gitignore_path = pathlib.Path(root_dir) / ".gitignore"
         mtime = 0
-        if gitignore_path.exists():
+        if not PathValidator.is_link(gitignore_path) and gitignore_path.exists():
             with contextlib.suppress(Exception):
                 mtime = gitignore_path.stat().st_mtime
         return FileUtils._get_cached_gitignore_spec(str(root_dir), mtime)
@@ -209,7 +262,7 @@ class FileUtils:
         """
         gitignore_path = pathlib.Path(root_dir) / ".gitignore"
         lines = []
-        if gitignore_path.exists():
+        if not PathValidator.is_link(gitignore_path) and gitignore_path.exists():
             try:
                 with open(gitignore_path, encoding="utf-8") as f:
                     lines = f.readlines()
@@ -226,7 +279,7 @@ class FileUtils:
         """
         gitignore_path = directory / ".gitignore"
         mtime = 0.0
-        if gitignore_path.exists():
+        if not PathValidator.is_link(gitignore_path) and gitignore_path.exists():
             with contextlib.suppress(Exception):
                 mtime = gitignore_path.stat().st_mtime
         return FileUtils._get_cached_gitignore_spec(str(directory), mtime)
@@ -257,7 +310,12 @@ class FileUtils:
         except ValueError:
             rel = pathlib.Path(".")
         chain: list[tuple[pathlib.Path, pathspec.PathSpec]] = []
-        candidates = [root, *(root / part for part in rel.parts if part not in (".", ""))]
+        candidates = [root]
+        curr = root
+        for part in rel.parts:
+            if part not in (".", ""):
+                curr = curr / part
+                candidates.append(curr)
         for directory in candidates:
             spec = FileUtils._dir_gitignore_spec(directory)
             if spec.patterns:
@@ -312,6 +370,8 @@ class FileUtils:
         is_dir: bool,
     ) -> bool:
         """Manual excludes + nested gitignore chain in one check."""
+        if os.path.normcase(name) == ".git":
+            return True
         for pattern in manual_excludes:
             rel_posix = str(rel_path).replace("\\", "/")
             if fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel_posix, pattern):
@@ -340,6 +400,8 @@ class FileUtils:
         Returns:
             True if should be ignored.
         """
+        if os.path.normcase(name) == ".git":
+            return True
         for pattern in manual_excludes:
             # Manual patterns follow gitignore-style "/" separators (e.g.
             # "docs/*"), but str(rel_path) yields "\" on Windows. Normalize
@@ -361,6 +423,7 @@ class FileUtils:
         manual_excludes: list[str],
         use_gitignore: bool = True,
         mode: str = "files",
+        stop_event: threading.Event | None = None,
     ) -> list[str]:
         """Gets project files or folders based on mode.
 
@@ -369,16 +432,21 @@ class FileUtils:
             manual_excludes: Exclusion patterns.
             use_gitignore: Whether to respect .gitignore.
             mode: 'files' or 'top_folders'.
+            stop_event: Optional cancellation signal.
 
         Returns:
             List of paths.
         """
         root = pathlib.Path(root_dir).resolve()
+        safe = PathValidator.for_root(root)
         git_spec = FileUtils.get_gitignore_spec(root) if use_gitignore else None
         results = []
 
         if mode == "top_folders":
-            for item in root.iterdir():
+            budget = _ScanBudget(stop_event)
+            for item in FileUtils._top_entries(root, budget):
+                if PathValidator.is_link(item) or not safe(item):
+                    continue
                 rel = item.relative_to(root)
                 if not FileUtils.should_ignore(
                     item.name, rel, manual_excludes, git_spec, item.is_dir()
@@ -386,10 +454,19 @@ class FileUtils:
                     results.append(str(item))
         else:
             for full_path, _rel_path in FileUtils.walk_filtered(
-                root, manual_excludes, git_spec, include_dirs=False
+                root, manual_excludes, git_spec, include_dirs=False, stop_event=stop_event
             ):
-                results.append(str(full_path))
-        return results
+                if safe(full_path):
+                    results.append(str(full_path))
+        return [] if stop_event and stop_event.is_set() else results
+
+    @staticmethod
+    def _top_entries(root: pathlib.Path, budget: _ScanBudget) -> Generator[pathlib.Path]:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if not budget.take():
+                    return
+                yield pathlib.Path(entry.path)
 
     @staticmethod
     def flatten_paths(
@@ -415,6 +492,8 @@ class FileUtils:
             return []
         unique_files = set()
         root = pathlib.Path(root_dir).resolve() if root_dir else None
+        safe = PathValidator.for_root(root) if root else None
+        budget = _ScanBudget(stop_event)
         git_spec = (
             FileUtils.get_gitignore_spec(root)
             if (root and use_gitignore)
@@ -423,18 +502,25 @@ class FileUtils:
         excludes = manual_excludes or []
 
         for p_str in paths:
-            p = pathlib.Path(p_str).resolve()
+            if not budget.take():
+                return []
+            candidate = (root / p_str) if root else pathlib.Path(p_str)
+            if PathValidator.is_link(candidate):
+                continue
+            p = candidate.resolve()
+            if root and not p.is_relative_to(root):
+                continue
             if not p.exists():
                 continue
 
             if p.is_file():
                 unique_files.add(str(p))
             elif p.is_dir():
-                for curr_root, dirs, files in os.walk(p):
-                    if stop_event is not None and stop_event.is_set():
-                        break
-
+                for curr_root, dirs, files in budget.walk(p):
                     curr_root_path = pathlib.Path(curr_root).resolve()
+                    if root and not curr_root_path.is_relative_to(root):
+                        dirs.clear()
+                        continue
                     chain = (
                         FileUtils.get_gitignore_chain(root, curr_root_path)
                         if (root and use_gitignore)
@@ -445,15 +531,13 @@ class FileUtils:
 
                     valid_dirs = []
                     for d in dirs:
+                        if not budget.take(0):
+                            return []
                         d_path = curr_root_path / d
+                        if PathValidator.is_link(d_path):
+                            continue
                         if root:
-                            if root == d_path:
-                                rel = pathlib.Path(".")
-                            elif root in d_path.parents:
-                                rel = d_path.relative_to(root)
-                            else:
-                                rel = d_path
-
+                            rel = d_path.relative_to(root)
                             if not FileUtils._should_ignore_entry(
                                 d, d_path, rel, excludes, chain, True
                             ):
@@ -466,25 +550,19 @@ class FileUtils:
                     dirs[:] = valid_dirs
 
                     for f in files:
+                        if not budget.take(0):
+                            return []
                         f_path = curr_root_path / f
+                        if PathValidator.is_link(f_path):
+                            continue
 
-                        is_rel = False
-                        try:
-                            if root:
-                                if hasattr(f_path, "is_relative_to"):
-                                    is_rel = f_path.is_relative_to(root)
-                                else:
-                                    is_rel = root == f_path or root in f_path.parents
-                        except Exception:
-                            pass
-
-                        rel = f_path.relative_to(root) if (root and is_rel) else f_path
+                        rel = f_path.relative_to(root) if root else f_path
                         if not FileUtils._should_ignore_entry(
                             f, f_path, rel, excludes, chain, False
-                        ):
+                        ) and (safe is None or safe(f_path)):
                             unique_files.add(str(f_path))
 
-        return sorted(unique_files)
+        return sorted(unique_files) if budget.take(0) else []
 
     @staticmethod
     @lru_cache(maxsize=128)
@@ -514,23 +592,30 @@ class FileUtils:
             return "utf-8"
 
     @staticmethod
-    def read_text_smart(file_path: pathlib.Path, max_bytes: int | None = None) -> str:
+    def read_text_smart(
+        file_path: pathlib.Path, max_bytes: int | None = None, *, require_complete: bool = False
+    ) -> str:
         """Reads file content with smart encoding detection.
 
         Args:
             file_path: Path to the file.
             max_bytes: Maximum bytes to read.
+            require_complete: Raise on a failed, short or oversized read.
 
         Returns:
             File content as string.
         """
         try:
             if not file_path.exists() or not file_path.is_file():
+                if require_complete:
+                    raise OSError("Not a readable file")
                 return ""
 
             # Guard against negative limits: f.read(-1) would slurp the
             # entire file, the exact opposite of the caller's intent.
             if max_bytes is not None and max_bytes <= 0:
+                if require_complete:
+                    raise ValueError("Invalid read limit")
                 return ""
 
             st = file_path.stat()
@@ -541,7 +626,9 @@ class FileUtils:
 
             with open(file_path, "rb") as f:
                 if max_bytes:
-                    raw = f.read(max_bytes)
+                    raw = f.read(max_bytes + int(require_complete))
+                    if require_complete and (len(raw) != st.st_size or len(raw) > max_bytes):
+                        raise OSError("Incomplete or oversized read")
                     try:
                         return raw.decode(encoding, errors="ignore")
                     except Exception:
@@ -549,6 +636,8 @@ class FileUtils:
                 else:
                     return f.read().decode(encoding, errors="ignore")
         except Exception as e:
+            if require_complete:
+                raise
             logger.debug(f"Smart read failed for {file_path}: {e}")
 
         # Final safety fallback using rb and decode to respect max_bytes
@@ -631,6 +720,7 @@ class FileUtils:
         excludes_str: str,
         use_gitignore: bool = True,
         max_depth: int = 15,
+        stop_event: threading.Event | None = None,
     ) -> str:
         """Generates an ASCII tree representation of a directory.
 
@@ -639,12 +729,14 @@ class FileUtils:
             excludes_str: Exclusion patterns string.
             use_gitignore: Whether to respect .gitignore.
             max_depth: Maximum tree depth.
+            stop_event: Optional cancellation signal.
 
         Returns:
             ASCII tree string.
         """
         root_dir = pathlib.Path(root_dir)
         lines = [f"Project: {root_dir.name}"]
+        budget = _ScanBudget(stop_event)
         excludes = [e.strip() for e in excludes_str.split() if e.strip()]
         git_spec = FileUtils.get_gitignore_spec(root_dir) if use_gitignore else None
 
@@ -653,6 +745,8 @@ class FileUtils:
             prefix: str = "",
             depth: int = 0,
         ) -> None:
+            if not budget.take(0):
+                return
             if depth > max_depth:
                 lines.append(f"{prefix}└── [Max Depth Reached ({max_depth}) ...]")
                 return
@@ -663,9 +757,17 @@ class FileUtils:
                     if not chain and git_spec and git_spec.patterns:
                         chain = [(root_dir, git_spec)]
                 with os.scandir(path) as it:
-                    entries = sorted(it, key=lambda e: (not e.is_dir(), e.name.lower()))
+                    entries = []
+                    for entry in it:
+                        if not budget.take():
+                            return
+                        if not PathValidator.is_link(pathlib.Path(entry.path)):
+                            entries.append(entry)
+                    entries.sort(key=lambda e: (not e.is_dir(), e.name.lower()))
                 valid_entries = []
                 for entry in entries:
+                    if not budget.take(0):
+                        return
                     rel_path = pathlib.Path(entry.path).relative_to(root_dir)
                     if not FileUtils._should_ignore_entry(
                         entry.name, entry.path, rel_path, excludes, chain, entry.is_dir()
@@ -673,12 +775,16 @@ class FileUtils:
                         valid_entries.append(entry)
 
                 for i, entry in enumerate(valid_entries):
+                    if not budget.take(0):
+                        return
                     is_last = i == len(valid_entries) - 1
                     connector = "└── " if is_last else "├── "
                     lines.append(f"{prefix}{connector}{entry.name}")
                     if entry.is_dir():
                         new_prefix = prefix + ("    " if is_last else "│   ")
                         _build_tree(entry.path, new_prefix, depth + 1)
+            except ScanLimitError:
+                raise
             except PermissionError:
                 logger.warning(f"Permission denied: {path}")
             except Exception:
@@ -686,6 +792,8 @@ class FileUtils:
 
         try:
             _build_tree(root_dir)
+        except ScanLimitError:
+            raise
         except Exception:
             logger.exception("Tree generation failed")
         return "\n".join(lines)

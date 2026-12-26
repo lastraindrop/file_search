@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import hmac
 import ipaddress
 import os
@@ -164,13 +163,10 @@ def _shutdown_tracked_processes() -> None:
 
     for pid in route_common.process_manager.pids:
         proc = route_common.process_manager.get(pid)
-        if proc is not None and proc.poll() is not None:
-            route_common.process_manager.unregister(pid)
+        if proc is None:
             continue
-        logger.info(f"Shutting down tracked process on exit: PID {pid}")
-        with contextlib.suppress(Exception):
-            terminate_process(pid)
-        route_common.process_manager.unregister(pid)
+        if not terminate_process(pid, proc):
+            logger.warning("Could not confirm shutdown of child %s", pid)
 
 
 def create_app() -> FastAPI:

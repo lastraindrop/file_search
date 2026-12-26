@@ -7,6 +7,7 @@ generation capabilities for AI assistants.
 
 import asyncio
 import pathlib
+import threading
 from collections.abc import Callable
 
 from file_cortex_core import (
@@ -127,7 +128,7 @@ async def search_files(
     Args:
         project_path: The project root path to search within.
         query: The search query string.
-        mode: Search mode - "smart", "exact", "regex", or "content".
+        mode: "smart", "exact", "regex" (relative paths), or "content" (literal text).
         excludes: Space-separated exclusion patterns.
 
     Returns:
@@ -142,6 +143,8 @@ async def search_files(
     proj_data = get_dm().get_project_data(root)
     max_size = proj_data.get("max_search_size_mb", 10)
 
+    stop = threading.Event()
+
     def run_search() -> list[str]:
         results = []
         gen = search_generator(
@@ -150,8 +153,9 @@ async def search_files(
             mode,
             manual_excludes=excludes,
             use_gitignore=True,
-            stop_event=None,
+            stop_event=stop,
             max_size_mb=max_size,
+            strict_errors=True,
         )
         truncated = False
         for res in gen:
@@ -168,7 +172,12 @@ async def search_files(
 
     # Run the disk scan off the event loop so the MCP transport (stdio
     # heartbeats, cancellation, other tools) stays responsive.
-    lines = await asyncio.to_thread(run_search)
+    try:
+        lines = await asyncio.to_thread(run_search)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    finally:
+        stop.set()
     return "\n".join(lines) if lines else "No matches found."
 
 
@@ -194,7 +203,7 @@ async def get_file_context(
 
     # B8: surface dropped paths instead of silently returning fewer files
     # than requested, so the caller knows context was filtered for safety.
-    safe_paths = [p for p in file_paths if PathValidator.is_safe(p, root)]
+    safe_paths = list(filter(PathValidator.for_root(root), file_paths))
     dropped = len(file_paths) - len(safe_paths)
     prefix = ""
     if dropped:
@@ -204,14 +213,18 @@ async def get_file_context(
         )
 
     fmt_norm = fmt.strip().lower()
+    stop = threading.Event()
 
     def _build() -> str:
         if fmt_norm == "xml":
-            return ContextFormatter.to_xml(safe_paths, root_dir=root)
-        return ContextFormatter.to_markdown(safe_paths, root_dir=root)
+            return ContextFormatter.to_xml(safe_paths, root_dir=root, stop_event=stop)
+        return ContextFormatter.to_markdown(safe_paths, root_dir=root, stop_event=stop)
 
     # Disk I/O off the event loop (see search_files).
-    return prefix + await asyncio.to_thread(_build)
+    try:
+        return prefix + await asyncio.to_thread(_build)
+    finally:
+        stop.set()
 
 
 @get_mcp().tool()
@@ -289,12 +302,15 @@ async def get_project_blueprint(
     if not root:
         return "Error: Project path is not registered or authorized."
 
+    stop = threading.Event()
+
     def _build_tree() -> str:
         return FileUtils.generate_ascii_tree(
             pathlib.Path(root),
             excludes_str=excludes,
             use_gitignore=True,
             max_depth=max_depth,
+            stop_event=stop,
         )
 
     try:
@@ -302,6 +318,8 @@ async def get_project_blueprint(
         return await asyncio.to_thread(_build_tree)
     except Exception as e:
         return f"Error generating blueprint: {e}"
+    finally:
+        stop.set()
 
 
 @get_mcp().tool()

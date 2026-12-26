@@ -1,13 +1,19 @@
-import { state, config, getInjectedApiToken } from './state.js';
+import { config, getApiToken } from './state.js';
 
-function _getApiToken() {
-    if (state.globalSettings.api_token) return state.globalSettings.api_token;
-    return getInjectedApiToken();
+try { localStorage.removeItem('fctx_api_token'); } catch (_) {}
+let promptShown = false;
+
+export function setApiToken(token) {
+    try {
+        if (token) sessionStorage.setItem('fctx_api_token', token.trim());
+        else sessionStorage.removeItem('fctx_api_token');
+        return true;
+    } catch (_) { return false; }
 }
 
 export async function _fetch(url, options = {}) {
     const headers = { ...(options.headers || {}) };
-    const token = _getApiToken();
+    const token = getApiToken();
     if (token) headers['X-API-Token'] = token;
     // A hung request must not leave action buttons stuck in their disabled
     // state forever ("Generating…", "Archiving…"): abort after a bounded
@@ -40,6 +46,18 @@ export async function _fetch(url, options = {}) {
                 detail = detail.map(d => (d && d.msg) ? d.msg : JSON.stringify(d)).join("; ");
             } else if (detail && typeof detail === "object") {
                 detail = JSON.stringify(detail);
+            }
+            if (res.status === 401) {
+                if (typeof window !== 'undefined' && !promptShown) {
+                    promptShown = true;
+                    setTimeout(() => {
+                        const token = window.prompt("Authentication required: Please enter your FileCortex API Token (FCTX_API_TOKEN):");
+                        if (token?.trim()) {
+                            if (setApiToken(token)) window.location.reload();
+                            else window.alert("Enable session storage and reload to authenticate.");
+                        }
+                    }, 50);
+                }
             }
             throw new Error(detail);
         }

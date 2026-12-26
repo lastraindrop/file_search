@@ -91,18 +91,13 @@ def get_children(path_str: str, dm: DataManager | None = None) -> list[dict[str,
     try:
         with os.scandir(path) as it:
             entries = sorted(it, key=lambda e: (not e.is_dir(), e.name.lower()))
-            norm_root = PathValidator.norm_path(project_root_path)
+            resolved_root = project_root_path.resolve()
             for entry in entries:
                 ep = pathlib.Path(entry.path)
                 try:
-                    rel = ep.resolve().relative_to(project_root_path.resolve())
-                except ValueError:
-                    norm_entry = PathValidator.norm_path(entry.path)
-                    if (norm_entry and norm_root and
-                            norm_entry.startswith(norm_root.rstrip("/") + "/")):
-                        rel = pathlib.Path(norm_entry[len(norm_root) :].lstrip("/"))
-                    else:
-                        continue
+                    rel = ep.resolve().relative_to(resolved_root)
+                except (ValueError, OSError, RuntimeError):
+                    continue
 
                 try:
                     entry_is_dir = entry.is_dir()

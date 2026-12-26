@@ -109,6 +109,9 @@ class DuplicateWorker(threading.Thread):
                 except Exception:
                     continue
 
+            if _cancelled():
+                return
+
             potential_groups = {s: p for s, p in size_map.items() if len(p) > 1}
 
             for size, paths in potential_groups.items():

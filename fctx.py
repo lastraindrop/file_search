@@ -146,13 +146,18 @@ def cmd_search(args: argparse.Namespace, data_mgr: DataManager) -> bool:
     proj_data = data_mgr.get_project_data(proj_root)
     max_size = proj_data.get("max_search_size_mb", 10)
 
-    results = list(search_generator(
-        pathlib.Path(proj_root),
-        args.query,
-        args.mode,
-        args.excludes or "",
-        max_size_mb=max_size,
-    ))
+    try:
+        results = list(search_generator(
+            pathlib.Path(proj_root),
+            args.query,
+            args.mode,
+            args.excludes or "",
+            max_size_mb=max_size,
+            strict_errors=True,
+        ))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return False
     if not results:
         print("No matches found.")
         return True

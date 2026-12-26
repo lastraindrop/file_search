@@ -73,8 +73,8 @@
 - [开发者指南](DEVELOPER_GUIDE.md)
 - [项目路线图](ROADMAP.md)
 - [测试说明](tests/README.md)
-- v6.6.0 审查报告：[架构审查](docs/ARCHITECTURE_REVIEW.md) | [定位与竞品分析](docs/POSITIONING_ANALYSIS.md) | [完整 Code Review](docs/CODE_REVIEW_V660.md) | [工程计划与测试台账](docs/IMPLEMENTATION_PLAN_V660.md)
-- v6.6.1 审查报告：[完整 Code Review 与修复台账](docs/CODE_REVIEW_V661.md)
+- v6.6.0 审查报告：[架构审查](docs/ARCHITECTURE_REVIEW.md) | [定位与竞品分析](docs/POSITIONING_ANALYSIS.md) | [工程计划与测试台账](docs/IMPLEMENTATION_PLAN_V660.md)（修复回归见 `tests/test_v660_review_fixes.py`）
+- v6.6.1 审查报告：轮次摘要见 [工程计划附录 A](docs/IMPLEMENTATION_PLAN_V660.md)，修复回归见 `tests/test_v661_review_fixes.py`
 
 ---
 
@@ -116,6 +116,12 @@ python web_app.py
 # 浏览器访问 http://127.0.0.1:8000
 ```
 > **部署约束**: 进度追踪（copy/extract 任务）为进程内实现，Web 服务必须以**单进程**运行（默认即是），请勿使用 `uvicorn --workers N` 多进程部署，否则轮询任务的进度端点可能返回 404。
+>
+> **行为变化（2026-12-26 审查修复）**:
+> - 浏览器端的 API Token 只保存在会话存储（`sessionStorage`），关闭标签页后需重新输入；HTTP 与 WebSocket 共用同一读取逻辑。
+> - 遍历默认跳过 `.git` 目录及同名工作树指针文件，显式指定的搜索根和文件不受影响；单次遍历上限 1,000,000 项，超限明确报错（HTTP 生成、统计、全部暂存返回 413）。
+> - `regex` 模式只匹配相对路径，不对文件内容执行正则；`content` 模式逐行查找字面文本。
+> - 配置损坏时按条目局部恢复并在界面提示，原件在下次写入前备份；无法恢复时禁止写入，需修复后重载或重启。
 
 ### CLI 工具
 ```bash

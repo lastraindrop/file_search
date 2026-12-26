@@ -414,6 +414,7 @@ export function renderTree(node, options = {}) {
     const header = document.createElement('div');
     header.className = 'tree-node d-flex align-items-center text-truncate animate-in';
     header.setAttribute('data-path', node.path);
+    header.setAttribute('data-node-type', node.type);
 
     if (node.type === 'file') {
         const cb = document.createElement('input');

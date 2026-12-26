@@ -3,7 +3,7 @@
 > 角色：本轮（v6.6.0）工作的完整记录 + 下一阶段的可执行计划
 > 组成：§1 现状分析 → §2 本轮已完成工作台账（内容+位置+验证）→ §3 单元测试体系（现有矩阵+新增 46 项明细+后续补测计划）→ §4 下一阶段计划（批次/顺序/位置/验收）→ §5 质量门禁与发布流程
 > 基线：846 passed / Ruff 0 errors / 版本 6.6.0
-> 更新：v6.6.1 追加轮后基线 **864 passed / 版本 6.6.1**，批次 2.0 范围扩充（见文末附录 A）；v6.6.1 修复台账见 `docs/CODE_REVIEW_V661.md`
+> 更新：v6.6.1 追加轮后基线 **864 passed / 版本 6.6.1**，批次 2.0 范围扩充（见文末附录 A）；v6.6.1 修复轮次摘要亦见该附录（独立台账 `CODE_REVIEW_V661.md` 已移除）
 > 更新：v7.0.0 发行工程轮后基线 **882 passed / 版本 7.0.0**，批次 2.0 中的桌面主线程 IO 项（导出/预览/暂存过滤/重命名预览）已随 v7.0 清零；完整评审与落地记录见 `docs/MASTER_REVIEW_AND_LANDING_PLAN.md`
 
 ---
@@ -90,7 +90,7 @@
 - 版本：`__init__.py` / `pyproject.toml` / README ×2 / 参数表 → **6.6.0**
 - 测试计数：`test_packaging.EXPECTED_TEST_COUNT=846`；README 头条与表格（新增 v6.6.0 行 46 项）
 - ROADMAP 新增 "Delivered in 6.6.0" 全清单 + 里程碑表；CURRENT_ENGINEERING_PLAN 基线与 v6.6.0 段落
-- 新增 `docs/` 四份报告（本文件 + ARCHITECTURE_REVIEW + POSITIONING_ANALYSIS + CODE_REVIEW_V660）
+- 新增 `docs/` 四份报告（本文件 + ARCHITECTURE_REVIEW + POSITIONING_ANALYSIS + CODE_REVIEW_V660；后者后续已移除，修复回归保留在 `tests/test_v660_review_fixes.py`）
 
 ## 3. 单元检测体系（细致而全方位的验证）
 
@@ -226,7 +226,7 @@ python -m build --no-isolation      # wheel 检查 templates/static/gui
 
 ## 附录 A：v6.6.1 追加轮（2026-09-09）
 
-又一轮多轨审查（核心库逐行 + Web 层 / 桌面+CLI+MCP / 前端三路并行，全部发现人工复核，含一次实测否决误报的 "critical" SRI 问题）产出 19 项生产修复 + 1 项测试隔离缺陷修复，18 项回归锚（`tests/test_v661_review_fixes.py`）。完整台账：`docs/CODE_REVIEW_V661.md`。要点：WS Origin 门禁（CSWSH）、解析根配置查询（杜绝幽灵注册）、WS 成功路径 PID 卫生 + 背压取消竞态、前端两条 WS 流的终态处理 + change 驱动控件（全选回归）、桌面暂存菜单/轮询单链/工具并发防护/统计 1MB 采样、CLI 项目相对路径 + GBK 编码守卫 + 退出码、MCP `to_thread` 全覆盖、conftest autouse 配置隔离（CLI/MCP 入口测试不再污染真实 `~/.filecortex/config.json`）。
+又一轮多轨审查（核心库逐行 + Web 层 / 桌面+CLI+MCP / 前端三路并行，全部发现人工复核，含一次实测否决误报的 "critical" SRI 问题）产出 19 项生产修复 + 1 项测试隔离缺陷修复，18 项回归锚（`tests/test_v661_review_fixes.py`）。本附录保留轮次摘要（独立台账 `docs/CODE_REVIEW_V661.md` 已移除），回归见 `tests/test_v661_review_fixes.py`。要点：WS Origin 门禁（CSWSH）、解析根配置查询（杜绝幽灵注册）、WS 成功路径 PID 卫生 + 背压取消竞态、前端两条 WS 流的终态处理 + change 驱动控件（全选回归）、桌面暂存菜单/轮询单链/工具并发防护/统计 1MB 采样、CLI 项目相对路径 + GBK 编码守卫 + 退出码、MCP `to_thread` 全覆盖、conftest autouse 配置隔离（CLI/MCP 入口测试不再污染真实 `~/.filecortex/config.json`）。
 
 ### 对批次 2.0 的范围扩充（v6.6.1 遗留并入）
 

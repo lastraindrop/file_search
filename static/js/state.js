@@ -117,10 +117,18 @@ export function getInjectedApiToken() {
     return document.querySelector('meta[name="fctx-api-token"]')?.content || "";
 }
 
+export function getApiToken() {
+    try {
+        const token = sessionStorage.getItem('fctx_api_token');
+        if (token) return token;
+    } catch (_) {}
+    return state.globalSettings.api_token || getInjectedApiToken();
+}
+
 export function buildWsUrl(path, params = {}) {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const base = `${proto}//${window.location.host}${path}`;
-    const token = state.globalSettings.api_token || getInjectedApiToken();
+    const token = getApiToken();
     if (token) params.token = token;
     const qs = Object.entries(params)
         .filter(([, v]) => v !== undefined && v !== null && v !== "")

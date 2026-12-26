@@ -214,13 +214,15 @@ class TestShutdownTrackedProcesses:
         from routers import common as route_common
 
         terminated = []
-        monkeypatch.setattr(
-            "file_cortex_core.process_utils.terminate_process",
-            lambda pid: terminated.append(pid),
-        )
-        live = MagicMock()
+        def stop(proc):
+            if proc.poll() is None:
+                terminated.append(proc.pid)
+                proc.poll.return_value = 0
+
+        monkeypatch.setattr("file_cortex_core.process_utils.stop_child", stop)
+        live = MagicMock(pid=111)
         live.poll.return_value = None  # still running
-        dead = MagicMock()
+        dead = MagicMock(pid=222)
         dead.poll.return_value = 0  # exited
 
         route_common.process_manager.register(111, live)

@@ -206,6 +206,9 @@ const App = {
     loadWorkspaces: async () => {
         try {
             const data = await api.loadWorkspaces();
+            if (data.config_warning && !App._lastWorkspacesData?.config_warning) {
+                ui.showToast(data.config_warning, 'danger');
+            }
             App._lastWorkspacesData = data;
             ui.renderWorkspaces(data);
         } catch (e) {
@@ -243,6 +246,11 @@ const App = {
 
         App.state.selectedFiles.clear();
         App.updateBulkUI();
+        App.state.currentFile = null;
+        App.state.isEditing = false;
+        const fileControls = document.getElementById('fileControls');
+        if (fileControls) fileControls.style.display = 'none';
+        App.clearPreviewPane();
 
         try {
             const data = await api.openProject(p);
@@ -877,13 +885,17 @@ const App = {
         list.innerHTML = '<div class="empty-state"><div class="empty-state-icon skeleton" style="width:24px;height:24px;border-radius:50%"></div><div class="empty-state-text">Searching...</div></div>';
         count.innerText = '...';
 
+        const excludeInput = document.getElementById('excludeInput');
+        const excludesVal = excludeInput ? excludeInput.value.trim() : '';
+
         const wsUrl = buildWsUrl(config.endpoints.wsSearch, {
             path: App.state.projectPath,
             query: query,
             mode: settings.mode,
             inverse: settings.inverse,
             case_sensitive: settings.caseSensitive,
-            include_dirs: settings.includeDirs
+            include_dirs: settings.includeDirs,
+            excludes: excludesVal
         });
 
         if (App.state.socket) App.state.socket.close();
@@ -1206,10 +1218,22 @@ const App = {
             if (timer) clearTimeout(timer);
             timer = setTimeout(() => { timer = null; flush(); }, 500);
         };
-        // flushNow() awaits the save itself: call it before re-reading the
-        // project from the server, otherwise the reload races the debounced
-        // write and resurrects the stale staging list in the UI.
-        schedule.flushNow = flush;
+        // flushNow() awaits pending changes ONLY if a write is actually scheduled (timer !== null).
+        // If no local write is scheduled, do not overwrite fresh server-side updates (e.g. stageAll)
+        // with stale local staging sets.
+        schedule.flushNow = async () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+                await flush();
+            }
+        };
+        schedule.cancel = () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+        };
         return schedule;
     })(),
 
@@ -1371,11 +1395,9 @@ const App = {
     toggleSelectAll: (checked) => {
         App.state.selectedFiles.clear();
         // Tree nodes exist in the DOM, but search results live in a virtual
-        // list where only the visible slice is rendered. Selecting "all"
-        // from a DOM query alone would (a) select only the rendered subset
-        // and (b) drop previously selected off-screen items. Merge both
-        // sources instead.
-        const domItems = document.querySelectorAll('.tree-node[data-path], .list-group-item[data-path]');
+        // list where only the visible slice is rendered. Only file nodes have
+        // checkboxes; directories and the project root itself must never be selected.
+        const domItems = document.querySelectorAll('.tree-node[data-node-type="file"][data-path], .list-group-item[data-path]');
         domItems.forEach(item => {
             const path = item.getAttribute('data-path');
             if (path) {
@@ -1403,7 +1425,7 @@ const App = {
         bulkButtons.forEach(btn => { btn.disabled = count === 0; });
         const selectAllCb = document.getElementById('selectAllCb');
         if (selectAllCb) {
-            const domItems = document.querySelectorAll('.tree-node[data-path], .list-group-item[data-path]');
+            const domItems = document.querySelectorAll('.tree-node[data-node-type="file"][data-path], .list-group-item[data-path]');
             const selectablePaths = new Set();
             domItems.forEach(item => {
                 const path = item.getAttribute('data-path');

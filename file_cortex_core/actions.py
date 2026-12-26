@@ -190,6 +190,8 @@ class FileOps:
             raise ValueError("Name must be a non-empty string.")
         if name in {".", ".."}:
             raise ValueError("Reserved relative names are not allowed.")
+        if os.name == "nt" and (":" in name or name.endswith((" ", "."))):
+            raise ValueError("Invalid Windows item name.")
         if any(sep in name for sep in ("/", "\\")):
             raise ValueError("Path separators are not allowed in item names.")
 
@@ -227,7 +229,10 @@ class FileOps:
             p = pathlib.Path(p_str)
             if not PathValidator.is_safe(p, project_path):
                 raise PermissionError("Source path is outside the project workspace.")
-            new_name = regex.sub(replacement, p.name, count=count if count > 0 else 0)
+            try:
+                new_name = regex.sub(replacement, p.name, count=count if count > 0 else 0)
+            except (re.error, IndexError) as exc:
+                raise ValueError(f"Invalid replacement: {exc}") from exc
             if new_name == p.name:
                 continue
             FileOps._validate_item_name(new_name)
@@ -451,7 +456,7 @@ class FileOps:
             raise FileNotFoundError("Parent directory does not exist.")
 
         new_path = parent_path / name
-        if new_path.exists():
+        if new_path.exists() or new_path.is_symlink():
             raise FileExistsError(
                 f"{'Directory' if is_dir else 'File'} already exists."
             )
@@ -483,8 +488,14 @@ class FileOps:
         if output_path.exists():
             raise FileExistsError("Archive output already exists.")
         resolved_output = output_path.resolve()
-        for p_str in paths:
-            source = pathlib.Path(p_str).resolve()
+        sources = [
+            PathValidator.project_item(raw, root_dir_p) if root_dir_p else pathlib.Path(raw)
+            for raw in paths
+        ]
+        for source in sources:
+            if PathValidator.is_link(source):
+                raise PermissionError("Cannot archive links")
+            source = source.resolve()
             if source == resolved_output or (source.is_dir() and source in resolved_output.parents):
                 raise ValueError("Archive output cannot be one of the selected paths.")
 
@@ -494,8 +505,21 @@ class FileOps:
         os.close(temp_fd)
         try:
             with zipfile.ZipFile(temp_name, "w", zipfile.ZIP_DEFLATED) as zipf:
-                for p_str in paths:
-                    p = pathlib.Path(p_str).resolve()
+                total_bytes = 0
+
+                def add_file(file: pathlib.Path, arc: str) -> None:
+                    nonlocal total_bytes
+                    if PathValidator.is_link(file) or not file.is_file():
+                        raise ValueError("Cannot archive linked or special files")
+                    size = file.stat().st_size
+                    total_bytes += size
+                    if (len(zipf.filelist) >= MAX_ZIP_MEMBERS or size > MAX_ZIP_MEMBER_BYTES
+                            or total_bytes > MAX_ZIP_TOTAL_BYTES):
+                        raise ValueError("Archive exceeds size or member limit")
+                    zipf.write(file, arc)
+
+                for source in sources:
+                    p = source.resolve()
                     if not p.exists():
                         continue
                     arcname = (
@@ -504,9 +528,11 @@ class FileOps:
                         else p.name
                     )
                     if p.is_file():
-                        zipf.write(p, arcname)
+                        add_file(p, arcname)
                     elif p.is_dir():
-                        for root, _, files in os.walk(p):
+                        for root, dirs, files in os.walk(p):
+                            if any(PathValidator.is_link(pathlib.Path(root) / d) for d in dirs):
+                                raise ValueError("Cannot archive linked directories")
                             for file in files:
                                 full_f = pathlib.Path(root) / file
                                 if root_dir_p and (
@@ -515,7 +541,7 @@ class FileOps:
                                     arc = full_f.relative_to(root_dir_p).as_posix()
                                 else:
                                     arc = full_f.relative_to(p.parent).as_posix()
-                                zipf.write(full_f, arc)
+                                add_file(full_f, arc)
             os.replace(temp_name, output_path)
         except Exception:
             with contextlib.suppress(FileNotFoundError):
@@ -840,10 +866,6 @@ class FileOps:
         if not zipfile.is_zipfile(zip_path):
             raise ValueError(f"Not a ZIP archive: {zip_path}")
 
-        # Create the destination only after the cheap validations pass so a
-        # rejected archive does not leave an empty directory behind.
-        dst_dir.mkdir(parents=True, exist_ok=True)
-
         extracted: list[str] = []
         infolist: list[zipfile.ZipInfo] = []
 
@@ -871,10 +893,11 @@ class FileOps:
             if task_id is not None:
                 ProgressTracker.start_task(task_id, total=len(infolist))
 
-            # Staging directory lives next to the destination so the final
-            # Pass 3 rename/move is on the same filesystem and therefore atomic.
+            # Stage on the same volume without creating missing destination
+            # directories until all members have been validated and read.
+            staging_parent = next((p for p in dst_dir.parents if p.exists()), dst_dir)
             temp_dir = pathlib.Path(
-                tempfile.mkdtemp(prefix=".fctx_extract_", dir=str(dst_dir.parent))
+                tempfile.mkdtemp(prefix=".fctx_extract_", dir=str(staging_parent))
             )
             committed_files: list[pathlib.Path] = []
             created_dirs: list[pathlib.Path] = []
@@ -932,6 +955,7 @@ class FileOps:
                 # Pass 3: atomically promote each staged member to its final
                 # destination. Per-file atomicity comes from shutil.move using
                 # os.rename on the same filesystem.
+                dst_dir.mkdir(parents=True, exist_ok=True)
                 for idx, (member, target, temp_target) in enumerate(plan):
                     if member.is_dir():
                         if not target.exists():
@@ -1116,10 +1140,10 @@ class ActionBridge:
                         "status": "success",
                     }
                 except subprocess.TimeoutExpired:
-                    from .process_utils import terminate_process
+                    from .process_utils import stop_child
 
-                    terminate_process(proc.pid)
-                    stdout, stderr = proc.communicate()
+                    stop_child(proc)
+                    stdout, stderr = proc.communicate(timeout=2)
                     return {
                         "stdout": stdout,
                         "stderr": stderr,
@@ -1168,6 +1192,11 @@ class ActionBridge:
             "bufsize": 1,
             "encoding": "utf-8",
             "errors": "replace",
+            "cwd": (
+                project_root
+                if os.path.exists(project_root) and os.path.isdir(project_root)
+                else None
+            ),
         }
 
         if os.name != "nt":
@@ -1210,7 +1239,8 @@ class ActionBridge:
         finally:
             if process and process.poll() is None:
                 try:
-                    process.terminate()
-                    process.wait(timeout=1)
+                    from .process_utils import stop_child
+
+                    stop_child(process)
                 except Exception:
-                    pass
+                    logger.exception("Failed to stop streaming tool")

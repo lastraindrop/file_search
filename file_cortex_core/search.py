@@ -110,7 +110,7 @@ def _submit_content_task(func: Any, *args: Any) -> Future | None:
 class SearchQuery(BaseModel):
     """Container for search parameters."""
     text: str = ""
-    mode: str = "smart"  # smart, exact, regex, content
+    mode: str = "smart"  # smart, exact, regex (path), content (literal)
     manual_excludes: str = ""
     include_dirs: bool = False
     use_gitignore: bool = True
@@ -158,16 +158,18 @@ class PathMatcher:
             self.plain_pos.append(tag if query.case_sensitive else tag.lower())
 
         self.main_re: re.Pattern | None = None
+        if query.mode not in ("smart", "exact", "regex", "content"):
+            raise ValueError(f"Unknown search mode: {query.mode}")
         if query.mode == "regex" and query.text.strip():
             try:
                 self.main_re = re.compile(query.text, self.flags)
-            except re.error:
-                logger.warning(f"Invalid regex search pattern: {query.text}")
+            except (re.error, OverflowError) as exc:
+                raise ValueError(f"Invalid regex: {exc}") from exc
 
     def matches(self, name: str, rel_path: pathlib.Path | None = None) -> bool:
         """Determines if a name/path matches the criteria."""
         if not (self.query.text or self.all_pos or self.neg_keywords) or (
-            self.query.text.strip() in (".", "..")
+            self.query.mode != "regex" and self.query.text.strip() in (".", "..")
             and not (self.all_pos or self.neg_keywords)
         ):
             found = False
@@ -188,7 +190,7 @@ class PathMatcher:
                 if self.main_re:
                     found = self.main_re.search(target_path) is not None and tags_match
                 else:
-                    found = False
+                    found = tags_match
             elif self.query.mode == "content":
                 found = tags_match
 
@@ -210,17 +212,31 @@ class ContentMatcher:
         self.query = query
         self.path_matcher = path_matcher
 
-    def match_file(self, path: pathlib.Path) -> tuple[bool, str]:
+    def match_file(
+        self, path: pathlib.Path, rel_path: pathlib.Path | None = None
+    ) -> tuple[bool, str]:
         """Scans file content for matches."""
-        if self.query.mode not in ("content", "regex") or not self.query.text.strip():
+        if self.query.mode != "content" or not self.query.text.strip():
             return False, ""
 
         try:
             limit = self.query.max_size_mb * 1024 * 1024
-            if path.stat().st_size > limit:
+            if limit <= 0 or path.stat().st_size > limit:
                 return False, ""
 
-            content = FileUtils.read_text_smart(path, max_bytes=limit)
+            target_rel = rel_path if rel_path is not None else path
+            path_value = str(target_rel).replace("\\", "/")
+            if not self.query.case_sensitive:
+                path_value = path_value.lower()
+            if not self.path_matcher.matches_tags(path_value):
+                # Inverting a failed path predicate requires no content access.
+                # Never expose a snippet from a tag-excluded file.
+                if not self.query.is_inverse or not path.is_file():
+                    return False, ""
+                with path.open("rb"):
+                    return True, ""
+
+            content = FileUtils.read_text_smart(path, max_bytes=limit, require_complete=True)
             found = False
             snippet = ""
 
@@ -229,23 +245,14 @@ class ContentMatcher:
             for line in content.splitlines():
                 target_line = line if self.query.case_sensitive else line.lower()
 
-                if self.query.mode == "regex" and self.path_matcher.main_re:
-                    if self.path_matcher.main_re.search(line):
-                        found = True
-                        snippet = line.strip()
-                        break
-                elif self.query.mode == "content" and target_query in target_line:
+                offset = target_line.find(target_query)
+                if offset >= 0:
                     found = True
-                    snippet = line.strip()
+                    start = max(0, min(offset - 128, len(line) - 512))
+                    snippet = line[start:start + 512].strip()
                     break
 
-            path_value = str(path).replace("\\", "/")
-            if not self.query.case_sensitive:
-                path_value = path_value.lower()
-            return (
-                (found and self.path_matcher.matches_tags(path_value)) != self.query.is_inverse,
-                snippet,
-            )
+            return found != self.query.is_inverse, snippet
         except Exception:
             logger.exception(f"Content search error in {path}")
             return False, ""
@@ -265,13 +272,14 @@ def search_generator(
     stop_event: threading.Event | None = None,
     positive_tags: list[str] | None = None,
     negative_tags: list[str] | None = None,
+    strict_errors: bool = False,
 ) -> Generator[dict[str, Any], None, None]:
     """Orchestrates the multi-mode search process.
 
     Args:
         root_dir: Directory to search.
         search_text: Query string.
-        search_mode: Type of search.
+        search_mode: smart, exact, regex (relative paths) or content (literal lines).
         manual_excludes: Glob patterns to skip.
         include_dirs: Whether to return directory matches.
         use_gitignore: Respect .gitignore files.
@@ -282,6 +290,7 @@ def search_generator(
         stop_event: External cancellation signal.
         positive_tags: List of required tags.
         negative_tags: List of forbidden tags.
+        strict_errors: Raise ValueError for invalid modes or regular expressions.
 
     Yields:
         Metadata dictionaries for each match.
@@ -303,11 +312,17 @@ def search_generator(
     # Content search needs actual text: without it a full-tree walk would
     # read every file for nothing. Tag-only filtering still works in path
     # modes, but there is no content to match here.
-    if query.mode == "content" and not query.text.strip() and not (
-        query.positive_tags or query.negative_tags
-    ):
+    if query.mode == "content" and not query.text.strip():
         return
 
+    try:
+        path_matcher = PathMatcher(query)
+    except ValueError as exc:
+        if strict_errors:
+            raise
+        # Legacy library callers expect an empty iterator on invalid input.
+        logger.warning("%s", exc)
+        return
     root_path = pathlib.Path(root_dir)
     # Patterns are matched with fnmatch, which is already case-insensitive on
     # Windows; on POSIX lowercasing them would break patterns that include
@@ -315,7 +330,6 @@ def search_generator(
     excludes = [e.strip() for e in query.manual_excludes.split() if e.strip()]
     git_spec = FileUtils.get_gitignore_spec(root_path) if query.use_gitignore else None
 
-    path_matcher = PathMatcher(query)
     content_matcher = ContentMatcher(query, path_matcher)
 
     count = 0
@@ -356,12 +370,19 @@ def search_generator(
                 if count >= query.max_results:
                     break
             elif query.mode == "content" and query.text:
+                rel_path_str = str(rel_path).replace("\\", "/")
+                if not query.case_sensitive:
+                    rel_path_str = rel_path_str.lower()
+                # Pre-filter using tags against relative path before disk reading
+                if not query.is_inverse and not path_matcher.matches_tags(rel_path_str):
+                    continue
+
                 # Robust submission: avoid the private ``_shutdown`` attribute
                 # (a CPython implementation detail). ``_submit_content_task``
                 # catches ``RuntimeError`` from ``submit`` -- the public signal
                 # that the pool is shut down (e.g. atexit fired during
                 # interpreter teardown) -- and reinitializes the pool once.
-                future = _submit_content_task(content_matcher.match_file, full_path)
+                future = _submit_content_task(content_matcher.match_file, full_path, rel_path)
                 if future is None:
                     break
                 content_futures[future] = meta
@@ -400,7 +421,7 @@ def search_generator(
                         if is_match:
                             count += 1
                             yield {
-                                "match_type": "Content Match",
+                                "match_type": "Inverse Match" if is_inverse else "Content Match",
                                 "snippet": snippet,
                                 **info,
                             }
@@ -446,7 +467,7 @@ def search_generator(
                 if is_match and info is not None:
                     count += 1
                     yield {
-                        "match_type": "Content Match",
+                        "match_type": "Inverse Match" if is_inverse else "Content Match",
                         "snippet": snippet,
                         **info,
                     }
@@ -514,6 +535,7 @@ class SearchWorker(threading.Thread):
             stop_event=self.stop_event,
             positive_tags=self.positive_tags,
             negative_tags=self.negative_tags,
+            strict_errors=True,
         )
         try:
             for result in gen:

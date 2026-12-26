@@ -75,7 +75,10 @@ def get_prompt_templates(path: str, dm: DataManager = _dm_dep) -> dict[str, str]
 @project_router.get("/api/workspaces")
 def get_workspaces(dm: DataManager = _dm_dep) -> dict[str, Any]:
     """Gets all workspaces."""
-    return dm.get_workspaces_summary()
+    summary: dict[str, Any] = dm.get_workspaces_summary()
+    if dm.load_warning:
+        summary["config_warning"] = dm.load_warning
+    return summary
 
 
 @project_router.post("/api/workspaces/pin")
@@ -83,7 +86,15 @@ def toggle_pin(
     req: WorkspacePinRequest, dm: DataManager = _dm_dep
 ) -> dict[str, bool]:
     """Toggles workspace pin status."""
-    return {"is_pinned": dm.toggle_pinned(req.path)}
+    if not req.path.strip():
+        raise HTTPException(status_code=400, detail="Invalid workspace path")
+    try:
+        norm_path = PathValidator.norm_path(PathValidator.validate_project(req.path))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Cannot pin sensitive directory") from exc
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid workspace path") from exc
+    return {"is_pinned": dm.toggle_pinned(norm_path)}
 
 
 @project_router.get("/api/recent_projects")
@@ -103,11 +114,12 @@ def api_add_note(req: NoteRequest, dm: DataManager = _dm_dep) -> dict[str, str]:
     # containment, and DataManager.add_note() would silently register an
     # arbitrary directory (e.g. the system root) as a project root,
     # bypassing validate_project() blocklists for all later endpoints.
-    if not get_valid_project_root(req.project_path, dm):
+    project_root = get_valid_project_root(req.project_path, dm)
+    if not project_root:
         raise HTTPException(status_code=403, detail="Access denied")
-    if not is_path_safe(req.file_path, req.project_path):
+    if not is_path_safe(req.file_path, project_root):
         raise HTTPException(status_code=403, detail="Path unsafe")
-    dm.add_note(req.project_path, req.file_path, req.note)
+    dm.add_note(project_root, req.file_path, req.note)
     return {"status": "ok"}
 
 
@@ -115,14 +127,15 @@ def api_add_note(req: NoteRequest, dm: DataManager = _dm_dep) -> dict[str, str]:
 def api_manage_tag(req: TagRequest, dm: DataManager = _dm_dep) -> dict[str, str]:
     """Manages tags on a file."""
     # Same registration gate as /api/project/note (see comment there).
-    if not get_valid_project_root(req.project_path, dm):
+    project_root = get_valid_project_root(req.project_path, dm)
+    if not project_root:
         raise HTTPException(status_code=403, detail="Access denied")
-    if not is_path_safe(req.file_path, req.project_path):
+    if not is_path_safe(req.file_path, project_root):
         raise HTTPException(status_code=403, detail="Path unsafe")
     if req.action == "add":
-        dm.add_tag(req.project_path, req.file_path, req.tag)
+        dm.add_tag(project_root, req.file_path, req.tag)
     else:
-        dm.remove_tag(req.project_path, req.file_path, req.tag)
+        dm.remove_tag(project_root, req.file_path, req.tag)
     return {"status": "ok"}
 
 
@@ -131,9 +144,10 @@ def api_save_session(
     req: SessionRequest, dm: DataManager = _dm_dep
 ) -> dict[str, str]:
     """Saves a project session."""
-    if not get_valid_project_root(req.project_path, dm):
+    project_root = get_valid_project_root(req.project_path, dm)
+    if not project_root:
         raise HTTPException(status_code=403, detail="Access denied")
-    dm.save_session(req.project_path, req.data)
+    dm.save_session(project_root, req.data)
     return {"status": "ok"}
 
 
@@ -142,15 +156,16 @@ def api_manage_favorites(
     req: FavoriteRequest, dm: DataManager = _dm_dep
 ) -> dict[str, str]:
     """Manages favorite groups."""
-    if not get_valid_project_root(req.project_path, dm):
+    project_root = get_valid_project_root(req.project_path, dm)
+    if not project_root:
         raise HTTPException(status_code=403, detail="Access denied")
     for file_path in req.file_paths:
-        if not is_path_safe(file_path, req.project_path):
+        if not is_path_safe(file_path, project_root):
             raise HTTPException(status_code=403, detail=f"Path unsafe: {file_path}")
     if req.action == "add":
-        dm.add_to_group(req.project_path, req.group_name, req.file_paths)
+        dm.add_to_group(project_root, req.group_name, req.file_paths)
     else:
-        dm.remove_from_group(req.project_path, req.group_name, req.file_paths)
+        dm.remove_from_group(project_root, req.group_name, req.file_paths)
     return {"status": "ok"}
 
 
@@ -159,10 +174,16 @@ def update_settings(
     req: ProjectSettingsRequest, dm: DataManager = _dm_dep
 ) -> dict[str, str]:
     """Updates project settings."""
-    if not get_valid_project_root(req.project_path, dm):
+    project_root = get_valid_project_root(req.project_path, dm)
+    if not project_root:
         raise HTTPException(status_code=403, detail="Access denied")
-    dm.update_project_settings(req.project_path, req.settings)
-    return {"status": "ok"}
+    try:
+        dm.update_project_settings(project_root, req.settings)
+        return {"status": "ok"}
+    except (ValueError, Exception) as e:
+        if isinstance(e, ValueError):
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        raise
 
 
 @project_router.post("/api/project/tools")
@@ -170,10 +191,11 @@ def update_tools(
     req: ToolsUpdateRequest, dm: DataManager = _dm_dep
 ) -> dict[str, str]:
     """Updates custom tools configuration."""
-    if not get_valid_project_root(req.project_path, dm):
+    project_root = get_valid_project_root(req.project_path, dm)
+    if not project_root:
         raise HTTPException(status_code=403, detail="Access denied")
     try:
-        dm.update_custom_tools(req.project_path, req.tools)
+        dm.update_custom_tools(project_root, req.tools)
         return {"status": "ok"}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -184,10 +206,11 @@ def update_categories(
     req: CategoriesUpdateRequest, dm: DataManager = _dm_dep
 ) -> dict[str, str]:
     """Updates quick categories."""
-    if not get_valid_project_root(req.project_path, dm):
+    project_root = get_valid_project_root(req.project_path, dm)
+    if not project_root:
         raise HTTPException(status_code=403, detail="Access denied")
     try:
-        dm.update_quick_categories(req.project_path, req.categories)
+        dm.update_quick_categories(project_root, req.categories)
         return {"status": "ok"}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e

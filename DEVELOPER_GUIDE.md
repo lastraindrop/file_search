@@ -124,7 +124,7 @@ The temporary-directory override is useful on Windows hosts where the system dri
 
 Tests are layered by core behavior, API contracts, security, CLI persistence, MCP, file operations, and frontend source contracts. Add a behavior test near the responsible layer. Source-string frontend tests are useful regression guards but do not replace browser E2E tests for races and focus behavior.
 
-Review reports for the v6.6.0 hardening round (architecture, positioning, full bug list, and the batched forward plan with per-fix test mapping) live in [`docs/`](docs/): `ARCHITECTURE_REVIEW.md`, `POSITIONING_ANALYSIS.md`, `CODE_REVIEW_V660.md`, and `IMPLEMENTATION_PLAN_V660.md`. The v6.6.1 bugfix round's ledger is `docs/CODE_REVIEW_V661.md`. The v7.0.0 master review, 41-item finding ledger, and release-engineering plan (with the implementation delivery record) is `docs/MASTER_REVIEW_AND_LANDING_PLAN.md`.
+Review reports for the v6.6.0 hardening round (architecture, positioning, and the batched forward plan with per-fix test mapping) live in [`docs/`](docs/): `ARCHITECTURE_REVIEW.md`, `POSITIONING_ANALYSIS.md`, and `IMPLEMENTATION_PLAN_V660.md`; the per-fix regression anchors are `tests/test_v660_review_fixes.py`. The v6.6.1 bugfix round's summary is appendix A of `docs/IMPLEMENTATION_PLAN_V660.md`, with regressions in `tests/test_v661_review_fixes.py`. The standalone `CODE_REVIEW_V660.md` and `CODE_REVIEW_V661.md` ledgers have been removed. The v7.0.0 master review, 41-item finding ledger, and release-engineering plan (with the implementation delivery record) is `docs/MASTER_REVIEW_AND_LANDING_PLAN.md`.
 
 ## Style and Review Rules
 

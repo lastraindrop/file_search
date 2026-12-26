@@ -7,6 +7,7 @@ Manages application and project configuration with atomic persistence.
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import logging
 import logging.handlers
@@ -20,7 +21,7 @@ import uuid
 from collections.abc import Generator
 from typing import Any, Final
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .security import PathValidator
 
@@ -79,12 +80,35 @@ def _is_process_alive(pid: int) -> bool:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
+_pending_unlocks: dict[pathlib.Path, str] = {}
+
+
+def _release_config_lock(path: pathlib.Path, owner: str) -> None:
+    """Retry transient sharing violations without removing a successor's lock."""
+    for attempt in range(3):
+        try:
+            if path.read_text(encoding="ascii").strip() == owner:
+                path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            if attempt < 2:
+                time.sleep(0.05)
+            else:
+                _pending_unlocks[path] = owner
+                logger.warning("Will retry releasing configuration lock %s", path, exc_info=True)
+
+
 @contextlib.contextmanager
 def _config_file_lock(config_file: pathlib.Path) -> Generator[None, None, None]:
     """Serializes read-merge-write config updates across local processes."""
     lock_file = config_file.with_suffix(config_file.suffix + ".lock")
     deadline = time.monotonic() + CONFIG_LOCK_TIMEOUT
     owner = f"{os.getpid()}:{uuid.uuid4().hex}"
+    pending = _pending_unlocks.pop(lock_file, None)
+    if pending is not None:
+        _release_config_lock(lock_file, pending)
     while True:
         try:
             fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -113,20 +137,21 @@ def _config_file_lock(config_file: pathlib.Path) -> Generator[None, None, None]:
                     continue
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError):
+            except ValueError:
                 try:
                     stale = (
                         time.time() - lock_file.stat().st_mtime
                         > CONFIG_LOCK_STALE_AFTER
                     )
                 except OSError:
-                    # Lock file vanished between the failed read and the
-                    # stat; just retry the acquisition loop.
-                    continue
+                    stale = False
                 if stale:
-                    with contextlib.suppress(FileNotFoundError, OSError):
+                    with contextlib.suppress(OSError):
                         lock_file.unlink()
-                    continue
+                        continue
+            except OSError:
+                # An unreadable lock may still belong to a live writer.
+                pass
             if time.monotonic() >= deadline:
                 raise TimeoutError("Timed out waiting for the configuration lock.") from None
             time.sleep(0.05)
@@ -135,9 +160,7 @@ def _config_file_lock(config_file: pathlib.Path) -> Generator[None, None, None]:
     finally:
         # PermissionError (e.g. AV software holding the file) must not mask
         # the original exception raised inside the with-block.
-        with contextlib.suppress(OSError, ValueError):
-            if lock_file.read_text(encoding="ascii").strip() == owner:
-                lock_file.unlink()
+        _release_config_lock(lock_file, owner)
 
 
 def _merge_config_values(base: Any, local: Any, disk: Any, key: str = "") -> Any:
@@ -165,6 +188,30 @@ def _merge_config_values(base: Any, local: Any, disk: Any, key: str = "") -> Any
     if key in {"staging_list", "recent_projects", "pinned_projects"}:
         return list(dict.fromkeys([*disk, *local]))
     return local
+
+
+def _update_in_place(dest: Any, source: Any) -> None:
+    """Updates Pydantic models in place to preserve external object references."""
+    if isinstance(dest, BaseModel) and isinstance(source, BaseModel):
+        for field, value in source:
+            if hasattr(dest, field):
+                curr = getattr(dest, field)
+                if isinstance(curr, BaseModel) and isinstance(value, BaseModel):
+                    _update_in_place(curr, value)
+                elif isinstance(curr, dict) and isinstance(value, dict):
+                    for k, v in value.items():
+                        if isinstance(curr.get(k), BaseModel) and isinstance(v, BaseModel):
+                            _update_in_place(curr[k], v)
+                        else:
+                            curr[k] = v
+                    for k in list(curr.keys()):
+                        if k not in value:
+                            del curr[k]
+                elif isinstance(curr, list) and isinstance(value, list):
+                    curr.clear()
+                    curr.extend(value)
+                else:
+                    setattr(dest, field, value)
 
 
 class SearchSettings(BaseModel):
@@ -247,6 +294,29 @@ class AppConfig(BaseModel):
     recent_projects: list[str] = Field(default_factory=list)
     pinned_projects: list[str] = Field(default_factory=list)
     global_settings: GlobalSettings = Field(default_factory=GlobalSettings)
+
+
+def _recover_config(raw: Any) -> AppConfig:
+    """Drop only invalid leaves; reverse index order keeps list locations valid."""
+    if not isinstance(raw, dict):
+        raise ValueError("Configuration must be an object")
+    try:
+        return AppConfig.model_validate(raw)
+    except ValidationError as error:
+        locations = {issue["loc"] for issue in error.errors()}
+        for loc in sorted(locations, reverse=True):
+            if not loc or loc == ("projects",):
+                raise
+            parent = raw
+            for key in loc[:-1]:
+                parent = parent[key]
+            if loc[-1] in ("custom_tools", "quick_categories") and len(loc) == 3:
+                # Never restore executable templates from defaults on repair.
+                parent[loc[-1]] = {}
+            else:
+                parent.pop(loc[-1])
+            logger.warning("Invalid configuration entry omitted: %s", loc)
+        return AppConfig.model_validate(raw)
 
 
 def _setup_logging() -> logging.Logger:
@@ -364,6 +434,10 @@ class DataManager:
 
     def _init_data(self) -> None:
         """Initializes the internal config state."""
+        self._io_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self.load_warning = ""
+        self._load_failed = False
         self.config: AppConfig = AppConfig()
         self._base_config_data: dict[str, Any] = self.config.model_dump()
         self.load()
@@ -438,7 +512,7 @@ class DataManager:
         Ensures all keys are properly normalized according to the current
         platform's rules. Legacy keys are migrated on-the-fly.
         """
-        with self._lock:
+        with self._io_lock:
             config_file = _get_config_file()
             if not config_file.exists():
                 return
@@ -448,7 +522,7 @@ class DataManager:
                     raw_data = json.load(f)
 
                 # Migrate and normalize project keys
-                if "projects" in raw_data:
+                if isinstance(raw_data, dict) and isinstance(raw_data.get("projects"), dict):
                     normalized_projects = {}
                     for k, v in raw_data["projects"].items():
                         try:
@@ -460,112 +534,130 @@ class DataManager:
                     raw_data["projects"] = normalized_projects
 
                 # Validate against schema
-                self.config = AppConfig.model_validate(raw_data)
+                try:
+                    loaded = AppConfig.model_validate(raw_data)
+                    self.load_warning = ""
+                except ValidationError:
+                    loaded = _recover_config(raw_data)
+                    self.load_warning = (
+                        "Invalid configuration entries were skipped. Check the log; "
+                        "the original will be backed up before saving."
+                    )
 
                 # Ensure list normalization
-                self.config.recent_projects = [
+                loaded.recent_projects = [
                     p
                     for p in [
                         PathValidator.norm_path(x)
-                        for x in self.config.recent_projects
+                        for x in loaded.recent_projects
                     ]
                     if p
                 ]
-                self.config.pinned_projects = [
+                loaded.pinned_projects = [
                     p
                     for p in [
                         PathValidator.norm_path(x)
-                        for x in self.config.pinned_projects
+                        for x in loaded.pinned_projects
                     ]
                     if p
                 ]
-                self._base_config_data = self.config.model_dump()
+                with self._lock:
+                    self.config = loaded
+                    self._base_config_data = loaded.model_dump()
+                    self._load_failed = False
 
             except Exception:
+                self._load_failed = True
+                self.load_warning = (
+                    "Cannot load config.json. Saving disabled until repaired and reloaded."
+                )
                 logger.exception("Failed to load or validate configuration")
 
     def save(self) -> None:
-            """Atomically persists the current configuration to disk."""
-            with self._lock:
-                config_file = _get_config_file()
-                temp_path: str | None = None
-                try:
-                    config_file.parent.mkdir(parents=True, exist_ok=True)
-                    with _config_file_lock(config_file):
-                        disk_data: dict[str, Any] = self._base_config_data
-                        if config_file.exists():
-                            try:
-                                with open(config_file, encoding="utf-8") as f:
-                                    disk_data = AppConfig.model_validate(
-                                        json.load(f)
-                                    ).model_dump()
-                            except Exception:
-                                # A corrupt or out-of-range on-disk config must not
-                                # brick every later save: treat it as "no external
-                                # edits" and rewrite the file from local state.
-                                # Preserve the corrupt file first so the user's
-                                # data can still be recovered manually.
-                                try:
-                                    stamp = time.strftime("%Y%m%d-%H%M%S")
-                                    backup_name = f"{config_file.name}.corrupt-{stamp}"
-                                    shutil.copy2(config_file, config_file.parent / backup_name)
-                                    logger.exception(
-                                        "Disk configuration is invalid; backed it up "
-                                        "to %s and rewriting it with the current "
-                                        "in-memory state.", backup_name,
-                                    )
-                                except Exception:
-                                    logger.exception(
-                                        "Disk configuration is invalid and could not "
-                                        "be backed up; rewriting it with the current "
-                                        "in-memory state."
-                                    )
+        """Serialize writers without holding the state lock during disk I/O."""
+        with self._io_lock:
+            if self._load_failed:
+                raise ValueError(self.load_warning)
+            self._save_snapshot()
 
-                        merged_data = _merge_config_values(
-                            self._base_config_data, self.config.model_dump(), disk_data
+    def _save_snapshot(self) -> None:
+        with self._lock:
+            snapshot = self.config.model_dump()
+        config_file = _get_config_file()
+        temp_path: str | None = None
+        try:
+            config_file.parent.mkdir(parents=True, exist_ok=True)
+            with _config_file_lock(config_file):
+                disk_data: dict[str, Any] = self._base_config_data
+                if config_file.exists():
+                    try:
+                        with open(config_file, encoding="utf-8") as f:
+                            disk_data = AppConfig.model_validate(json.load(f)).model_dump()
+                    except ValueError:
+                        # A corrupt or out-of-range on-disk config must not
+                        # brick every later save: treat it as "no external
+                        # edits" and rewrite the file from local state.
+                        # Preserve the corrupt file first so the user's
+                        # data can still be recovered manually.
+                        try:
+                            stamp = time.strftime("%Y%m%d-%H%M%S")
+                            suffix = f"{stamp}-{uuid.uuid4().hex}"
+                            backup_name = f"{config_file.name}.corrupt-{suffix}"
+                            shutil.copy2(config_file, config_file.parent / backup_name)
+                            logger.exception(
+                                "Disk configuration is invalid; backed it up "
+                                "to %s and rewriting it with the current "
+                                "in-memory state.",
+                                backup_name,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Disk configuration is invalid and could not "
+                                "be backed up; refusing to overwrite it."
+                            )
+                            raise
+
+                merged_data = _merge_config_values(self._base_config_data, snapshot, disk_data)
+                validated_app = AppConfig.model_validate(merged_data)
+                data_json = validated_app.model_dump_json(indent=4)
+
+                with tempfile.NamedTemporaryFile(
+                    "w",
+                    encoding="utf-8",
+                    suffix=".json.tmp",
+                    dir=str(config_file.parent),
+                    delete=False,
+                ) as f:
+                    temp_path = f.name
+                    f.write(data_json)
+
+                for attempt in range(MAX_SAVE_RETRIES):
+                    try:
+                        os.replace(temp_path, config_file)
+                        temp_path = None
+                        break
+                    except PermissionError:
+                        if attempt == MAX_SAVE_RETRIES - 1:
+                            raise
+                        time.sleep(0.05 * (attempt + 1))
+                # Preserve live references held by the desktop UI
+                # while reflecting merged changes, and align base snapshot with disk state.
+                with self._lock:
+                    current = self.config.model_dump()
+                    if current != snapshot:
+                        # Keep edits made while the file lock was busy.
+                        validated_app = AppConfig.model_validate(
+                            _merge_config_values(snapshot, current, merged_data)
                         )
-                        # Validate + serialize the merged view WITHOUT
-                        # rebinding self.config: long-lived callers (desktop
-                        # GUI) hold direct ProjectConfig references, and a
-                        # wholesale model_validate() here silently orphans
-                        # them so their later mutations never reach disk.
-                        # External disk edits are adopted onto the disk file
-                        # only; they keep flowing through every save via the
-                        # three-way merge (local-unchanged keys take disk).
-                        data_json = AppConfig.model_validate(
-                            merged_data
-                        ).model_dump_json(indent=4)
+                    _update_in_place(self.config, validated_app)
+                    self._base_config_data = copy.deepcopy(merged_data)
 
-                        with tempfile.NamedTemporaryFile(
-                            "w",
-                            encoding="utf-8",
-                            suffix=".json.tmp",
-                            dir=str(config_file.parent),
-                            delete=False,
-                        ) as f:
-                            temp_path = f.name
-                            f.write(data_json)
-
-                        for attempt in range(MAX_SAVE_RETRIES):
-                            try:
-                                os.replace(temp_path, config_file)
-                                temp_path = None
-                                break
-                            except PermissionError:
-                                if attempt == MAX_SAVE_RETRIES - 1:
-                                    raise
-                                time.sleep(0.05 * (attempt + 1))
-                        # Snapshot the LOCAL tree (not the merged view) so
-                        # externally-added keys stay "local-untouched" and
-                        # are re-adopted from disk on every subsequent save.
-                        self._base_config_data = self.config.model_dump()
-
-                except Exception:
-                    if temp_path and os.path.exists(temp_path):
-                        with contextlib.suppress(Exception):
-                            os.unlink(temp_path)
-                    logger.exception("Failed to save configuration")
-                    raise
+        except Exception:
+            if temp_path and os.path.exists(temp_path):
+                with contextlib.suppress(Exception):
+                    os.unlink(temp_path)
+            logger.exception("Failed to save configuration")
+            raise
 
     def add_to_recent(self, path: str) -> None:
         """Adds a project path to the recent list, maintaining a cap.
@@ -584,7 +676,7 @@ class DataManager:
             self.config.recent_projects.insert(0, norm_p)
             self.config.recent_projects = self.config.recent_projects[:15]
             self.config.last_directory = norm_p
-            self.save()
+        self.save()
 
     def toggle_pinned(self, path: str) -> bool:
         """Toggles the pinned status of a workspace.
@@ -606,24 +698,24 @@ class DataManager:
             else:
                 self.config.pinned_projects.append(norm_p)
                 status = True
-            self.save()
-            return status
+        self.save()
+        return status
 
     def get_workspaces_summary(self) -> dict[str, list[dict[str, str]]]:
         """Returns a summarized view of pinned and recent workspaces."""
         with self._lock:
-            return {
-                "pinned": [
-                    {"path": p, "name": pathlib.Path(p).name}
-                    for p in self.config.pinned_projects
-                    if os.path.exists(p)
-                ],
-                "recent": [
-                    {"path": p, "name": pathlib.Path(p).name}
-                    for p in self.config.recent_projects
-                    if os.path.exists(p) and p not in self.config.pinned_projects
-                ],
-            }
+            pinned = self.config.pinned_projects.copy()
+            recent = self.config.recent_projects.copy()
+        return {
+            "pinned": [
+                {"path": p, "name": pathlib.Path(p).name}
+                for p in pinned if os.path.exists(p)
+            ],
+            "recent": [
+                {"path": p, "name": pathlib.Path(p).name}
+                for p in recent if p not in pinned and os.path.exists(p)
+            ],
+        }
 
     def get_project_data_obj(self, path_str: str) -> ProjectConfig:
         """Retrieves the ProjectConfig object for a path, creating if needed.
@@ -664,14 +756,16 @@ class DataManager:
         with self._lock:
             proj = self.get_project_data_obj(project_path)
             added_count = 0
+            staged = set(proj.staging_list)
             for raw_p in paths:
                 p = PathValidator.norm_path(raw_p)
-                if p and p not in proj.staging_list:
+                if p and p not in staged:
+                    staged.add(p)
                     proj.staging_list.append(p)
                     added_count += 1
-            if added_count > 0:
-                self.save()
-            return added_count
+        if added_count > 0:
+            self.save()
+        return added_count
 
     def resolve_project_root(self, target_path_str: str) -> str | None:
         """Identifies which registered project a path belongs to.
@@ -682,19 +776,16 @@ class DataManager:
         Returns:
             The normalized project root path, or None if not found.
         """
-        with self._lock:
-            try:
-                if not target_path_str:
-                    return None
-                # Search from longest root to shortest to handle nested projects correctly
-                for p_root in sorted(self.config.projects.keys(), key=len, reverse=True):
-                    # A lexical prefix is not a workspace boundary: an in-project
-                    # symlink can otherwise point to files outside the workspace.
-                    if PathValidator.is_safe(target_path_str, p_root):
-                        return p_root
-            except (ValueError, OSError):
-                pass
+        if not target_path_str:
             return None
+        with self._lock:
+            roots = list(self.config.projects)
+        for root in sorted(roots, key=len, reverse=True):
+            if PathValidator.is_safe(target_path_str, root):
+                with self._lock:
+                    if root in self.config.projects:
+                        return root
+        return None
 
     def add_note(self, project_path: str, file_path: str, note: str) -> None:
         """Stores a note for a specific file."""
@@ -703,7 +794,8 @@ class DataManager:
             norm_f = PathValidator.norm_path(file_path)
             if norm_f:
                 proj.notes[norm_f] = note
-                self.save()
+        if norm_f:
+            self.save()
 
     def add_tag(self, project_path: str, file_path: str, tag: str) -> None:
         """Adds a tag to a file."""
@@ -715,7 +807,10 @@ class DataManager:
                     proj.tags[norm_f] = []
                 if tag not in proj.tags[norm_f]:
                     proj.tags[norm_f].append(tag)
-                    self.save()
+                else:
+                    return
+        if norm_f:
+            self.save()
 
     def remove_tag(self, project_path: str, file_path: str, tag: str) -> None:
         """Removes a tag from a file."""
@@ -724,7 +819,9 @@ class DataManager:
             norm_f = PathValidator.norm_path(file_path)
             if norm_f in proj.tags and tag in proj.tags[norm_f]:
                 proj.tags[norm_f].remove(tag)
-                self.save()
+            else:
+                return
+        self.save()
 
     def save_session(self, project_path: str, session_data: dict[str, Any]) -> None:
         """Records a user session for a project."""
@@ -732,7 +829,7 @@ class DataManager:
             proj = self.get_project_data_obj(project_path)
             proj.sessions.insert(0, session_data)
             proj.sessions = proj.sessions[:5]
-            self.save()
+        self.save()
 
     def update_project_settings(self, project_path: str, settings: dict[str, Any]) -> None:
         """Updates multiple project settings, enforcing whitelists.
@@ -741,22 +838,20 @@ class DataManager:
             project_path: The project root.
             settings: Dictionary of keys and values to update.
         """
+        settings = settings.copy()
+        if isinstance(settings.get("staging_list"), list):
+            normalized = [
+                p for p in (PathValidator.norm_path(x) for x in settings["staging_list"]) if p
+            ]
+            if not all(map(PathValidator.for_root(project_path), normalized)):
+                raise ValueError("Staging paths must stay inside the project.")
+            settings["staging_list"] = normalized
         with self._lock:
             proj = self.get_project_data_obj(project_path)
             candidate = proj.model_dump()
             for k, v in settings.items():
                 if k in self.MUTABLE_SETTINGS:
-                    if k == "staging_list" and isinstance(v, list):
-                        normalized = [
-                            p for p in [PathValidator.norm_path(x) for x in v] if p
-                        ]
-                        if any(
-                            not PathValidator.is_safe(path, project_path)
-                            for path in normalized
-                        ):
-                            raise ValueError("Staging paths must stay inside the project.")
-                        candidate[k] = normalized
-                    elif k == "search_settings" and isinstance(v, dict):
+                    if k == "search_settings" and isinstance(v, dict):
                         candidate[k] = SearchSettings.model_validate(v).model_dump()
                     elif k == "custom_tools":
                         if not isinstance(v, dict) or not all(
@@ -787,8 +882,11 @@ class DataManager:
             norm_key = PathValidator.norm_path(project_path)
             if not norm_key:
                 raise ValueError("Project path must not be empty.")
-            self.config.projects[norm_key] = proj
-            self.save()
+            if norm_key in self.config.projects:
+                _update_in_place(self.config.projects[norm_key], proj)
+            else:
+                self.config.projects[norm_key] = proj
+        self.save()
 
     def update_custom_tools(self, project_path: str, tools: dict[str, str]) -> None:
         """Updates the custom tools dictionary for a project."""
@@ -802,7 +900,7 @@ class DataManager:
         with self._lock:
             proj = self.get_project_data_obj(project_path)
             proj.custom_tools = tools
-            self.save()
+        self.save()
 
     def update_quick_categories(self, project_path: str, categories: dict[str, str]) -> None:
         """Updates quick categories, ensuring no traversal in relative paths."""
@@ -821,7 +919,7 @@ class DataManager:
                 if any(seg == ".." for seg in segments):
                     raise ValueError(f"Category path '{rel_dir}' contains illegal '..' traversal.")
             proj.quick_categories = categories
-            self.save()
+        self.save()
 
     def add_to_group(self, project_path: str, group_name: str, file_paths: list[str]) -> None:
         """Adds files to a favorite group."""
@@ -829,11 +927,13 @@ class DataManager:
             proj = self.get_project_data_obj(project_path)
             if group_name not in proj.groups:
                 proj.groups[group_name] = []
+            members = set(proj.groups[group_name])
             for raw_p in file_paths:
                 p = PathValidator.norm_path(raw_p)
-                if p and p not in proj.groups[group_name]:
+                if p and p not in members:
+                    members.add(p)
                     proj.groups[group_name].append(p)
-            self.save()
+        self.save()
 
     def remove_from_group(self, project_path: str, group_name: str, file_paths: list[str]) -> None:
         """Removes files from a favorite group."""
@@ -844,7 +944,9 @@ class DataManager:
                     norm_p = PathValidator.norm_path(raw_path)
                     if norm_p in proj.groups[group_name]:
                         proj.groups[group_name].remove(norm_p)
-                self.save()
+            else:
+                return
+        self.save()
 
     def update_global_settings(self, settings: dict[str, Any]) -> None:
         """Updates global settings with validation."""
@@ -852,4 +954,4 @@ class DataManager:
             current = self.config.global_settings.model_dump()
             current.update(settings)
             self.config.global_settings = GlobalSettings.model_validate(current)
-            self.save()
+        self.save()

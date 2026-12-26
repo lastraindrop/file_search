@@ -22,7 +22,7 @@ from file_cortex_core import (
     search_generator,
     terminate_process,
 )
-from routers.common import register_process, unregister_process
+from routers.common import process_manager, register_process
 from routers.services import (
     get_dm,
     get_project_config_for_path,
@@ -91,6 +91,17 @@ def _make_enqueue(
     return enqueue
 
 
+async def _watch_disconnect(
+    websocket: WebSocket, stop_event: threading.Event, result_queue: asyncio.Queue
+) -> None:
+    """Notice abandoned searches and silent processes even when no data is sent."""
+    while True:
+        if (await websocket.receive())["type"] == "websocket.disconnect":
+            stop_event.set()
+            await result_queue.put("DISCONNECTED")
+            return
+
+
 @router.websocket("/ws/search")
 async def websocket_search(
     websocket: WebSocket,
@@ -101,6 +112,7 @@ async def websocket_search(
     inverse: bool = False,
     case_sensitive: bool = False,
     include_dirs: bool = False,
+    excludes: str | None = None,
     dm: DataManager = _dm_dep,
 ) -> None:
     """Streams search results over WebSocket."""
@@ -124,7 +136,7 @@ async def websocket_search(
         return
 
     p = pathlib.Path(path)
-    excludes = proj_config.get("excludes", "")
+    search_excludes = excludes or proj_config.get("excludes", "")
 
     result_queue: asyncio.Queue[dict[str, Any] | str] = asyncio.Queue(maxsize=100)
     main_loop = asyncio.get_running_loop()
@@ -141,11 +153,12 @@ async def websocket_search(
                 p,
                 query,
                 mode,
-                excludes,
+                search_excludes,
                 include_dirs=include_dirs,
                 is_inverse=inverse,
                 case_sensitive=case_sensitive,
                 max_size_mb=max_size,
+                strict_errors=True,
                 stop_event=stop_event,
             ):
                 if stop_event.is_set():
@@ -175,10 +188,13 @@ async def websocket_search(
             enqueue("DONE")
 
     search_task = asyncio.create_task(asyncio.to_thread(run_search))
+    watcher = asyncio.create_task(_watch_disconnect(websocket, stop_event, result_queue))
 
     try:
         while True:
             res = await result_queue.get()
+            if res == "DISCONNECTED":
+                break
             if res == "DONE":
                 await websocket.send_json({"status": "DONE"})
                 break
@@ -197,6 +213,9 @@ async def websocket_search(
         stop_event.set()
         # BUG-W4 fix: always cancel + await search_task to prevent orphan threads.
         search_task.cancel()
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watcher
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await search_task
 
@@ -243,79 +262,81 @@ async def websocket_action_stream(
         await websocket.close()
         return
 
-    current_pid = [None]
+    current = []
+    cleanup_lock = threading.Lock()
     stop_event = threading.Event()
     result_queue: asyncio.Queue[dict[str, Any] | str] = asyncio.Queue(maxsize=100)
     main_loop = asyncio.get_running_loop()
     enqueue = _make_enqueue(stop_event, result_queue, main_loop)
 
     def terminate_current_process() -> None:
-        if not current_pid[0]:
-            return
-        try:
-            terminate_process(current_pid[0])
-            unregister_process(current_pid[0])
-        except Exception:
-            logger.exception(f"Cleanup failed for pid {current_pid[0]}")
+        with cleanup_lock:
+            if current:
+                proc = current.pop()
+                if not terminate_process(proc.pid, proc):
+                    logger.warning("Could not confirm cleanup for child %s", proc.pid)
 
     def run_stream() -> None:
         proc = None
         try:
             proc = ActionBridge.create_process(template, path, project_root)
-            current_pid[0] = proc.pid
             if not register_process(proc.pid, proc):
                 # Capacity exceeded: the process was already spawned by
                 # create_process, so it must be terminated to avoid an
                 # orphan/leaked subprocess.
                 try:
                     proc.kill()
+                    proc.wait(timeout=2)
                 except Exception:
                     logger.exception("Failed to kill unregistered process")
                 enqueue({"error": "Too many active processes"})
                 return
 
-            enqueue({"pid": proc.pid})
+            with cleanup_lock:
+                current.append(proc)
+            if stop_event.is_set() or not enqueue({"pid": proc.pid}):
+                return
 
             if proc.stdout:
                 for line in proc.stdout:
                     if not enqueue({"out": line}):
-                        terminate_current_process()
                         return
 
             proc.wait()
-            unregister_process(proc.pid)
-            # The process finished normally: clear the PID so the finally
-            # clause below does not taskkill a dead (possibly reused) PID.
-            current_pid[0] = None
+            with cleanup_lock:
+                current.clear()
+                process_manager.unregister(proc.pid, proc)
             enqueue({"exit_code": proc.returncode})
         except Exception as e:
             enqueue({"error": str(e)})
         finally:
-            if proc and proc.pid:
-                unregister_process(proc.pid)
+            terminate_current_process()
             enqueue("DONE")
 
     stream_task = asyncio.create_task(asyncio.to_thread(run_stream))
+    watcher = asyncio.create_task(_watch_disconnect(websocket, stop_event, result_queue))
 
     try:
         while True:
             res = await result_queue.get()
+            if res == "DISCONNECTED":
+                break
             if res == "DONE":
                 await websocket.send_json({"status": "DONE"})
                 break
             await websocket.send_json(res)
     except WebSocketDisconnect:
         stop_event.set()
-        if current_pid[0]:
-            logger.info(f"AUDIT - Terminating abandoned process {current_pid[0]}")
-            terminate_current_process()
     except Exception as e:
         logger.exception("Action stream error")
         with contextlib.suppress(Exception):
             await websocket.send_json({"status": "ERROR", "msg": str(e)})
     finally:
         stop_event.set()
-        terminate_current_process()
+        watcher.cancel()
+        await asyncio.to_thread(terminate_current_process)
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watcher
         stream_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await stream_task

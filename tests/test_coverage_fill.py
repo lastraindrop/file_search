@@ -29,8 +29,10 @@ class TestTerminateProcess:
         """On Windows terminate_process calls taskkill."""
         if os.name != "nt":
             pytest.skip("Windows-only test")
+        proc = MagicMock(pid=12345)
+        proc.poll.return_value = None
         with patch("subprocess.run") as mock_run:
-            process_utils.terminate_process(12345)
+            process_utils.stop_child(proc)
             mock_run.assert_called_once()
             args = mock_run.call_args[0][0]
             assert "taskkill" in args

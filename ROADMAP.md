@@ -1,6 +1,19 @@
 # FileCortex Roadmap
 
-> Current version: 7.0.0 | Updated: 2026-09-17 | Current verification: 882 passed, Ruff 0 errors
+> Current version: 7.0.0 | Updated: 2026-12-26 | Current verification: 917 passed, Ruff 0 errors
+
+## Review Rounds After 7.0.0 (Unreleased, 2026-12-26)
+
+Two review passes closed 22 findings; no version bump.
+
+- [x] File operations: every target in a batch is resolved against its project root (no prefix-based pass), link cycles are blocked, extraction directories are created only after the archive validates, ZIP entry/size limits enforced.
+- [x] Traversal: iterative scan budget with cooperative cancel (HTTP disconnect, MCP exit, desktop close) and a 1,000,000-entry cap per scan with an explicit error (413 over HTTP); `.git` pruned by default unless explicitly selected; `regex` mode matches relative paths only.
+- [x] Config: a writer lock serializes load/save without blocking reads; damaged entries are recovered locally with a visible warning, the original is backed up before the next write, and an unrecoverable file blocks writes.
+- [x] Processes: `stop_child` confirms exit through registered handles only, keeps the handle when a stop fails, escalates on timeout; WS disconnect cleans up by handle.
+- [x] Web: the API token is stored in `sessionStorage` only; HTTP and WebSocket share one reader and the legacy `localStorage` key is cleared.
+- [x] Docker image starts through the `fctx-web` entry point.
+- [x] Docs: the standalone `CODE_REVIEW_V660.md` / `CODE_REVIEW_V661.md` ledgers were removed; remaining references point at the plan appendix and the regression tests.
+- 33 collected regression tests added (`tests/test_review_boundaries.py`, `tests/test_round2.py`, 884 → 917) plus `tests/auth_round2.mjs`.
 
 ## Delivered in 7.0.0 (Release Engineering & Review Round)
 
@@ -23,7 +36,7 @@
 - [x] CLI: relative path arguments anchor to the project root (stage/copy/extract); search results display relative paths on Windows; redirected output survives non-UTF-8 codepages (`errors="replace"`); tool execution failures flip the exit code; `--limit` is clamped.
 - [x] MCP: `get_file_context`/`get_project_blueprint`/`get_file_stats` run disk I/O via `asyncio.to_thread` (event loop no longer stalls); `search_files` documents the content mode.
 - [x] Tests: CLI/MCP entry-point tests are isolated from the real `~/.filecortex/config.json` via an autouse conftest fixture (previously wrote pytest temp dirs into the developer's real config).
-- [x] Housekeeping: dead code removed (unused API wrappers/endpoints, harmful UI stub, dead constant, unreachable branches); global-settings request fields bounded; `_make_enqueue`/`_origin_allowed` deduplicated. 18 regression tests added (`tests/test_v661_review_fixes.py`); full ledger in `docs/CODE_REVIEW_V661.md`.
+- [x] Housekeeping: dead code removed (unused API wrappers/endpoints, harmful UI stub, dead constant, unreachable branches); global-settings request fields bounded; `_make_enqueue`/`_origin_allowed` deduplicated. 18 regression tests added (`tests/test_v661_review_fixes.py`); round summary in appendix A of `docs/IMPLEMENTATION_PLAN_V660.md`.
 
 ## Delivered in 6.6.0 (Review-Driven Hardening Round)
 

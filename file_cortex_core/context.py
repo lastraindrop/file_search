@@ -2,6 +2,8 @@
 """Context generation and noise reduction for FileCortex."""
 
 import pathlib
+import re
+import threading
 from typing import Final
 from xml.sax.saxutils import escape as xml_escape
 
@@ -59,6 +61,7 @@ class ContextFormatter:
     @staticmethod
     def _cdata(value: str) -> str:
         """Makes arbitrary text safe for a CDATA section."""
+        value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", "\ufffd", value)
         return value.replace("]]>", "]]]]><![CDATA[>")
 
     @staticmethod
@@ -70,6 +73,7 @@ class ContextFormatter:
         use_gitignore: bool = True,
         apply_noise_reducer: bool = False,
         max_files: int = MAX_EXPORT_FILES,
+        stop_event: threading.Event | None = None,
     ) -> str:
         """Converts files to markdown format.
 
@@ -81,12 +85,13 @@ class ContextFormatter:
             use_gitignore: Whether to respect .gitignore.
             apply_noise_reducer: Whether to apply noise reduction to content.
             max_files: Maximum number of files to include (OOM protection).
+            stop_event: Optional cancellation signal for scanning and formatting.
 
         Returns:
             Markdown formatted string.
         """
         all_files = FileUtils.flatten_paths(
-            paths, root_dir, manual_excludes, use_gitignore
+            paths, root_dir, manual_excludes, use_gitignore, stop_event=stop_event
         )
 
         found_file_count = len(all_files)
@@ -105,6 +110,8 @@ class ContextFormatter:
         root = pathlib.Path(root_dir).resolve() if root_dir else None
 
         for index, f_str in enumerate(all_files):
+            if stop_event and stop_event.is_set():
+                return ""
             if total_bytes >= MAX_TOTAL_CONTENT_BYTES:
                 logger.warning(
                     f"Export truncated at {total_bytes} bytes "
@@ -161,6 +168,7 @@ class ContextFormatter:
         include_blueprint: bool = True,
         apply_noise_reducer: bool = True,
         max_files: int = MAX_EXPORT_FILES,
+        stop_event: threading.Event | None = None,
     ) -> str:
         """Converts files to XML format with CDATA and optional blueprint.
 
@@ -173,12 +181,13 @@ class ContextFormatter:
             include_blueprint: Whether to include project structure blueprint.
             apply_noise_reducer: Whether to apply noise reduction to content.
             max_files: Maximum number of files to include (OOM protection).
+            stop_event: Optional cancellation signal for scanning and formatting.
 
         Returns:
             XML formatted string.
         """
         all_files = FileUtils.flatten_paths(
-            paths, root_dir, manual_excludes, use_gitignore
+            paths, root_dir, manual_excludes, use_gitignore, stop_event=stop_event
         )
 
         found_file_count = len(all_files)
@@ -201,7 +210,9 @@ class ContextFormatter:
 
         if include_blueprint and root:
             ex_str = " ".join(manual_excludes) if manual_excludes else ""
-            blueprint = ContextFormatter.generate_blueprint(str(root), ex_str, use_gitignore)
+            blueprint = ContextFormatter.generate_blueprint(
+                str(root), ex_str, use_gitignore, stop_event=stop_event
+            )
             blocks.append("<blueprint>\n<![CDATA[\n")
             blocks.append(ContextFormatter._cdata(blueprint))
             blocks.append("\n]]>\n</blueprint>\n\n")
@@ -209,6 +220,8 @@ class ContextFormatter:
         blocks.append("<context>\n")
 
         for f_str in all_files:
+            if stop_event and stop_event.is_set():
+                return ""
             if total_bytes >= MAX_TOTAL_CONTENT_BYTES:
                 logger.warning(
                     f"Export truncated at {total_bytes} bytes "
@@ -262,19 +275,21 @@ class ContextFormatter:
 
     @staticmethod
     def generate_blueprint(
-        root_dir: str, excludes_str: str, use_gitignore: bool = True
+        root_dir: str, excludes_str: str, use_gitignore: bool = True,
+        stop_event: threading.Event | None = None,
     ) -> str:
         """Generates a project blueprint (ASCII tree).
 
         Args:
             root_dir: Root directory.
             excludes_str: Exclusion patterns.
+            stop_event: Optional cancellation signal for scanning.
             use_gitignore: Whether to respect .gitignore.
 
         Returns:
             Blueprint string.
         """
         tree = FileUtils.generate_ascii_tree(
-            root_dir, excludes_str, use_gitignore, max_depth=5
+            root_dir, excludes_str, use_gitignore, max_depth=5, stop_event=stop_event
         )
         return f"--- PROJECT BLUEPRINT ---\n\n{tree}\n"

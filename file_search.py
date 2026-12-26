@@ -60,6 +60,9 @@ class FileCortexApp:
         self.root.geometry("1280x850")
 
         self.data_mgr = DataManager()
+        if self.data_mgr.load_warning:
+            messagebox.showwarning("配置恢复", self.data_mgr.load_warning)
+        self._closing = threading.Event()
         self.current_dir: pathlib.Path | None = None
         self.current_proj_config: ProjectConfig | None = None
         self.search_thread: threading.Thread | None = None
@@ -333,7 +336,7 @@ class FileCortexApp:
         for v, t in {
             "smart": "智能",
             "exact": "精确",
-            "regex": "正则",
+            "regex": "路径正则",
             "content": "内容",
         }.items():
             ttk.Radiobutton(
@@ -822,6 +825,7 @@ class FileCortexApp:
                     manual_excludes,
                     use_gitignore=use_gitignore,
                     mode=stage_mode,
+                    stop_event=self._closing,
                 )
                 added = self.data_mgr.batch_stage(str(root_dir), items)
                 error = None
@@ -1058,6 +1062,7 @@ class FileCortexApp:
                     current_dir_str,
                     manual_excludes,
                     use_git,
+                    stop_event=self._closing,
                 )
 
                 count = len(all_files)
@@ -1067,6 +1072,8 @@ class FileCortexApp:
                 # 1MB and extrapolate proportionally.
                 read_cap = 1024 * 1024
                 for f_str in all_files:
+                    if self._closing.is_set():
+                        return
                     p = pathlib.Path(f_str)
                     if p.is_file() and not FileUtils.is_binary(p):
                         try:
@@ -1771,6 +1778,7 @@ class FileCortexApp:
                     final_text = ContextFormatter.to_xml(
                         staging_snapshot,
                         root_dir,
+                        stop_event=self._closing,
                         prompt_prefix=prefix,
                         manual_excludes=manual_excludes,
                         use_gitignore=use_git,
@@ -1779,6 +1787,7 @@ class FileCortexApp:
                     final_text = ContextFormatter.to_markdown(
                         staging_snapshot,
                         root_dir,
+                        stop_event=self._closing,
                         prompt_prefix=prefix,
                         manual_excludes=manual_excludes,
                         use_gitignore=use_git,
@@ -2056,9 +2065,13 @@ class FileCortexApp:
             try:
                 # M5: boundary-check the source path, consistent with
                 # delete/move.
-                if not self._is_within_project(p):
+                if (
+                    not self._is_within_project(p)
+                    or PathValidator.norm_path(str(p))
+                    == PathValidator.norm_path(str(self.current_dir))
+                ):
                     messagebox.showerror(
-                        "安全限制", "目标路径不在当前项目根目录下。"
+                        "安全限制", "目标路径不在当前项目根目录下或为项目根目录本身。"
                     )
                     return
                 FileOps.rename_file(str(p), new_name)
@@ -2079,7 +2092,11 @@ class FileCortexApp:
         if messagebox.askyesno("确认批量删除", msg):
             try:
                 for p in paths:
-                    if not PathValidator.is_safe(str(p), str(self.current_dir)):
+                    if (
+                        not PathValidator.is_safe(str(p), str(self.current_dir))
+                        or PathValidator.norm_path(str(p))
+                        == PathValidator.norm_path(str(self.current_dir))
+                    ):
                         logger.warning(f"Blocking unsafe desktop delete: {p}")
                         continue
                     FileOps.delete_file(str(p))
@@ -2099,7 +2116,11 @@ class FileCortexApp:
         if dst_dir:
             try:
                 for p in paths:
-                    if not PathValidator.is_safe(str(p), str(self.current_dir)):
+                    if (
+                        not PathValidator.is_safe(str(p), str(self.current_dir))
+                        or PathValidator.norm_path(str(p))
+                        == PathValidator.norm_path(str(self.current_dir))
+                    ):
                         continue
                     if not PathValidator.is_safe(dst_dir, str(self.current_dir)):
                         messagebox.showerror(
@@ -2216,6 +2237,7 @@ class FileCortexApp:
         """
         with contextlib.suppress(Exception):
             self.stop_event.set()
+            self._closing.set()
         with contextlib.suppress(Exception):
             self.root.destroy()
 

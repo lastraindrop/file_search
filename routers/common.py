@@ -57,14 +57,16 @@ class ProcessManager:
             self._processes[pid] = proc
             return True
 
-    def unregister(self, pid: int) -> None:
+    def unregister(self, pid: int, expected: subprocess.Popen | None = None) -> None:
         """Removes a process from the registry.
 
         Args:
             pid: Process ID to remove.
+            expected: If supplied, do not remove a replacement process.
         """
         with self._lock:
-            self._processes.pop(pid, None)
+            if expected is None or self._processes.get(pid) is expected:
+                self._processes.pop(pid, None)
 
     def get(self, pid: int) -> subprocess.Popen | None:
         """Retrieves a registered process by PID.

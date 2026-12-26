@@ -8,7 +8,9 @@ file system access.
 import ntpath
 import os
 import pathlib
+import stat
 import sys
+from collections.abc import Callable
 from typing import Final
 
 # Constants for path validation
@@ -34,6 +36,44 @@ class PathValidator:
     """
 
     @staticmethod
+    def is_link(path: pathlib.Path) -> bool:
+        """Include Windows junctions and reparse points on Python 3.10+."""
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return stat.S_ISLNK(info.st_mode) or bool(
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+
+    @staticmethod
+    def project_item(raw: str, root: pathlib.Path) -> pathlib.Path:
+        """Bind an item to the resolved project root before any side effects."""
+        if not raw.strip() or "\0" in raw or raw.replace("/", "\\").startswith(("\\\\", "?\\")):
+            raise ValueError("Invalid project item")
+        item = pathlib.Path(raw)
+        if ".." in item.parts or (item.anchor and not item.is_absolute()):
+            raise PermissionError("Ambiguous project path")
+        path = root / item
+        if path == root:
+            raise ValueError("Cannot operate on the project root")
+        if not path.is_relative_to(root):
+            raise PermissionError("Path outside project")
+        current = root
+        for part in path.relative_to(root).parts:
+            if os.name == "nt" and (":" in part or part.endswith((" ", "."))):
+                raise ValueError("Invalid Windows path component")
+            current /= part
+            if PathValidator.is_link(current):
+                raise PermissionError("Linked project items are not supported")
+        resolved = path.resolve()
+        if root not in resolved.parents:
+            raise PermissionError("Path outside project")
+        return resolved
+
+    @staticmethod
     def is_safe(target_path: str | pathlib.Path, root_path: str | pathlib.Path) -> bool:
         """Checks if a target path is securely contained within a root path.
 
@@ -46,10 +86,35 @@ class PathValidator:
             constructs like UNC paths on Windows (unless explicitly allowed).
             Returns False if root_path is empty or if an error occurs.
         """
+        return PathValidator._contains(target_path, root_path, None)
+
+    @staticmethod
+    def for_root(root: str | pathlib.Path) -> Callable[[str | pathlib.Path], bool]:
+        """Cache only the boundary resolution for one batch; always resolve targets."""
+        resolved: dict[str, str] = {}
+        return lambda target: PathValidator._contains(target, root, resolved)
+
+    @staticmethod
+    def _contains(
+        target_path: str | pathlib.Path,
+        root_path: str | pathlib.Path,
+        resolved: dict[str, str] | None,
+    ) -> bool:
         if not root_path:
             return False
+
+        def resolve_root(raw: str) -> str:
+            if resolved is None:
+                return str(pathlib.Path(raw).resolve())
+            if raw not in resolved:
+                resolved[raw] = str(pathlib.Path(raw).resolve())
+            return resolved[raw]
         try:
             target_raw = _strip_win_long_prefix(str(target_path))
+            if target_raw != str(target_path) and not pathlib.PureWindowsPath(
+                target_raw
+            ).is_absolute():
+                return False
             root_raw = _strip_win_long_prefix(str(root_path))
 
             # Detect Windows-style paths (drive letters or UNC)
@@ -83,7 +148,7 @@ class PathValidator:
                 target_norm = ntpath.normpath(target_norm_raw).replace("/", "\\").lower()
 
                 # Resolve symlinks to prevent symlink traversal attacks
-                root_norm = str(pathlib.Path(root_norm).resolve()).replace("/", "\\").lower()
+                root_norm = resolve_root(root_norm).replace("/", "\\").lower()
                 target_norm = (
                     str(pathlib.Path(target_norm).resolve()).replace("/", "\\").lower()
                 )
@@ -102,7 +167,7 @@ class PathValidator:
             target_norm = os.path.abspath(target_norm_raw)
 
             # Resolve symlinks to prevent symlink traversal attacks
-            root_norm = str(pathlib.Path(root_norm).resolve())
+            root_norm = resolve_root(root_norm)
             target_norm = str(pathlib.Path(target_norm).resolve())
 
             root_prefix = root_norm.rstrip(os.sep) + os.sep

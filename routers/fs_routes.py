@@ -45,6 +45,16 @@ fs_router = APIRouter()
 _dm_dep = Depends(get_dm)
 
 
+def _project_items(paths: list[str], project_root: str) -> list[str]:
+    try:
+        root = pathlib.Path(project_root).resolve(strict=True)
+        return [str(PathValidator.project_item(path, root)) for path in paths]
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Access denied") from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid project item") from exc
+
+
 @fs_router.post("/api/fs/children")
 def api_children(
     req: ChildrenRequest, dm: DataManager = _dm_dep
@@ -107,15 +117,14 @@ def rename_file(
             status_code=403, detail="Access denied (Invalid project path)"
         )
 
-    if not is_path_safe(req.path, project_root):
-        raise HTTPException(status_code=403, detail="Access denied")
+    source, = _project_items([req.path], project_root)
 
     if any(sep in req.new_name for sep in (os.sep, "/")):
         raise HTTPException(status_code=400, detail="Invalid characters in new name")
 
     try:
         logger.info(f"AUDIT - Renaming: {req.path} -> {req.new_name}")
-        new_path = FileOps.rename_file(req.path, req.new_name)
+        new_path = FileOps.rename_file(source, req.new_name)
         return {"status": "ok", "new_path": new_path}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -130,9 +139,7 @@ def api_batch_rename(
     if not project_root:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    for p in req.paths:
-        if not is_path_safe(p, project_root):
-            raise HTTPException(status_code=403, detail=f"Path unsafe: {p}")
+    paths = _project_items(req.paths, project_root)
 
     try:
         logger.info(
@@ -140,8 +147,8 @@ def api_batch_rename(
             f"{len(req.paths)} items"
         )
         results = FileOps.batch_rename(
-            req.project_path,
-            req.paths,
+            project_root,
+            paths,
             req.pattern,
             req.replacement,
             req.dry_run,
@@ -164,10 +171,7 @@ def delete_files(req: FileDeleteRequest, dm: DataManager = _dm_dep) -> dict[str,
         )
 
     try:
-        for p in req.paths:
-            if not is_path_safe(p, project_root):
-                logger.warning(f"Blocking potentially unsafe delete access: {p}")
-                raise HTTPException(status_code=403, detail=f"Access denied for {p}")
+        for p in _project_items(req.paths, project_root):
             logger.info(f"AUDIT - Deleting: {p}")
             FileOps.delete_file(p)
         return {"status": "ok"}
@@ -191,6 +195,11 @@ def api_move(req: FileMoveRequest, dm: DataManager = _dm_dep) -> dict[str, Any]:
                 logger.warning(
                     f"Blocking potentially unsafe move: {src} -> {req.dst_dir}"
                 )
+                skipped_paths.append(src)
+                continue
+
+            if PathValidator.norm_path(src) == PathValidator.norm_path(src_root):
+                logger.warning(f"Blocking move of project root itself: {src}")
                 skipped_paths.append(src)
                 continue
 
@@ -294,12 +303,11 @@ def api_archive(
 ) -> dict[str, str]:
     """Archives selected files."""
     try:
-        if not get_valid_project_root(req.project_root, dm):
+        project_root = get_valid_project_root(req.project_root, dm)
+        if not project_root:
             raise HTTPException(status_code=403, detail="Access denied")
 
-        for p in req.paths:
-            if not is_path_safe(p, req.project_root):
-                raise HTTPException(status_code=403, detail=f"Unsafe path: {p}")
+        paths = _project_items(req.paths, project_root)
 
         # Defense in depth: reject path separators of BOTH POSIX ('/') and
         # Windows ('\\') forms regardless of host OS, plus traversal-only
@@ -317,15 +325,15 @@ def api_archive(
             f"AUDIT - Archiving {len(req.paths)} items to {req.output_name} "
             f"in {req.project_root}"
         )
-        output_file = os.path.join(req.project_root, req.output_name)
+        output_file, = _project_items([req.output_name], project_root)
         # Authoritative revalidation: the resolved archive path must remain
         # inside the project root, blocking any traversal the name checks miss.
-        if not PathValidator.is_safe(output_file, req.project_root):
+        if not PathValidator.is_safe(output_file, project_root):
             raise HTTPException(
                 status_code=403, detail="Archive output escapes project root"
             )
         result_path = FileOps.archive_selection(
-            req.paths, output_file, req.project_root
+            paths, output_file, project_root
         )
         return {"status": "ok", "archive_path": result_path}
     except HTTPException:
@@ -345,7 +353,7 @@ def collect_paths_api(
         project_root = get_valid_project_root(req.project_root, dm)
         if not project_root:
             raise HTTPException(status_code=403, detail="Unauthorized project root")
-        if any(not is_path_safe(path, project_root) for path in req.paths):
+        if not all(map(PathValidator.for_root(project_root), req.paths)):
             raise HTTPException(status_code=403, detail="All paths must stay inside the project")
 
         return {
